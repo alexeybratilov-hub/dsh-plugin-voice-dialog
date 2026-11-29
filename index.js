@@ -9,16 +9,19 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SpeechEngine, SpeechEngineError } from './lib/engine.js'
 import { hostAllowed, originAllowed, contentTypeAllowed, validateWav, quotaDecision, parseJsonBody } from './lib/guard.js'
 import { inspectWav, isSilent, isHallucination, MIN_SPEECH_MS } from './lib/audio.js'
 import { WakeStreamer } from './lib/wake-stream.js'
-import { createApprovalStore, ALWAYS_APPROVE, ALWAYS_DENY, permissionKey } from './lib/approvals.js'
+import { createApprovalStore, ALWAYS_APPROVE, ALWAYS_DENY, CODE_TIER, permissionKey } from './lib/approvals.js'
 import { parseVoiceDecision } from './lib/voice-decision.js'
-import { createToolbox, createScreenshotTool, createApprovalPolicy, requiresApproval } from './lib/toolbox.js'
+import { createToolbox, createScreenshotTool, createApprovalPolicy, requiresApproval, resolveTier } from './lib/toolbox.js'
 import { createActionsLog } from './lib/actions-log.js'
+import { createPcTools } from './lib/pc/read-tools.js'
+import { blocklistPatterns } from './lib/pc/blocklist.js'
+import { createClickTool, createTypeTool, createKeyTool, createFocusTool, createLaunchTool } from './lib/pc/input-tools.js'
 
 export const inject = ['webServer']
 
@@ -32,9 +35,9 @@ const KWS_TRIGGER = Number(process.env.VOICE_KWS_TRIGGER) || 0.85
 
 /**
  * Sherpa-onnx (C++) читает пути из argv через ANSI-кодировку, поэтому
- * кириллица в пути к плагину («C:\\Ассистент\\…») превращается в «?» и модель
- * не находится. Когда путь не ASCII, подсовываем ASCII-джанкшен на тот же
- * каталог движка: файлы те же, а аргументы процессы видят латиницей.
+ * кириллица в пути к плагину превращается в «?» и модель не находится. Когда
+ * путь не ASCII, подсовываем ASCII-джанкшен на тот же каталог движка: файлы
+ * те же, а аргументы процессы видят латиницей.
  */
 function asciiEngineRoot(root) {
   if (!/[^\x00-\x7F]/.test(root)) return root
@@ -75,8 +78,134 @@ const PREFIX = '/voice-dialog'
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
 const ASSISTANT_FILE = join(DSH_HOME, 'voice-assistant.json')
 const ASSISTANT_SESSION_FILE = join(DSH_HOME, 'voice-assistant-session.json')
+/**
+ * Инструменты, которые голосовая сессия ассистента не получает никогда: запуск
+ * команд и запись файлов. Подтверждением такой вызов не открывается — в
+ * голосовом диалоге подтверждение слишком легко произнести случайно.
+ */
+const ASSISTANT_DENIED_TOOLS = [
+  'bash', 'shell', 'pwsh', 'powershell', 'terminal', 'terminal_bash', 'run_code',
+  'write', 'edit', 'str_replace_editor', 'apply_patch', 'present',
+  'subagent', 'subagent_fork', 'subagent_result', 'workflow', 'office', 'jobs',
+]
+/**
+ * Белый список голосовой сессии: инструменты компьютера (`pc_*`) и чтение с
+ * поиском. Всё остальное — отказ, даже если платформа добавит новый инструмент:
+ * список разрешённого, а не запрещённого, поэтому новый опасный инструмент по
+ * умолчанию недоступен.
+ */
+const ASSISTANT_ALLOWED_TOOLS = [
+  'read', 'list', 'list_files', 'glob', 'grep', 'web_search', 'web_fetch',
+  'skill', 'todo_write', 'ask_user', 'ask_user_question',
+]
+/** Код подтверждения: четыре цифры — столько же, сколько выдаёт очередь. */
+const CODE_PATTERN = /\b\d{4}\b/
+
+/**
+ * Код подтверждения из тела ответа: отдельным полем или цифрами в самой фразе.
+ * «Да, четыре восемь два один» кодом не считается — распознавание приходит
+ * цифрами, а не словами, и угадывать здесь опаснее, чем переспросить.
+ * @param {{ code?: unknown }} payload
+ * @param {string} [text] - распознанная фраза
+ * @returns {string}
+ */
+function decisionCode(payload, text = '') {
+  const direct = payload?.code
+  if (typeof direct === 'string' && CODE_PATTERN.test(direct)) {
+    return direct.match(CODE_PATTERN)[0]
+  }
+  if (Number.isInteger(direct) && CODE_PATTERN.test(String(direct))) return String(direct)
+  const found = String(text ?? '').match(CODE_PATTERN)
+  return found === null ? '' : found[0]
+}
+
+/**
+ * Разрешён ли инструмент голосовой сессии ассистента: компьютер и чтение — да,
+ * запуск команд и запись файлов — нет. Белый список, а не чёрный: новый опасный
+ * инструмент платформы не должен появляться у голоса сам собой.
+ * @param {string} name
+ * @returns {boolean}
+ */
+function assistantToolAllowed(name) {
+  if (name.startsWith('pc_')) return true
+  if (ASSISTANT_DENIED_TOOLS.includes(name)) return false
+  return ASSISTANT_ALLOWED_TOOLS.includes(name)
+}
+
+/**
+ * Возможности, которые есть только у рабочего стола Windows: снимок экрана
+ * (`desktop`), чтение интерфейса (`pc:screen`) и мышь с клавиатурой
+ * (`pc:input`). В браузерной или серверной сборке их нечем обслужить.
+ */
+const DESKTOP_CAPABILITIES = new Set(['desktop', 'pc:screen', 'pc:input'])
+
+/**
+ * Имя профиля хоста: `desktop` — приложение-оболочка, `web` — браузерная
+ * сборка. Службу `profileContext` объявляет сам хост; вне его (встраивание,
+ * тестовый стенд) имени нет, и это не ошибка.
+ * @param {object} [ctx]
+ * @returns {string}
+ */
+function hostProfileName(ctx) {
+  const profile = typeof ctx?.get === 'function' ? ctx.get('profileContext') : undefined
+  return typeof profile?.name === 'string' ? profile.name : ''
+}
+
+/**
+ * Проверка возможности для реестра инструментов: на вход приходит
+ * `spec.capability`, а не имя инструмента (`lib/toolbox.js`, `run`).
+ *
+ * Инструменты рабочего стола работают только на Windows и только в
+ * Desktop-оболочке: в браузерной или серверной сборке у процесса нет рабочего
+ * стола, и вызов PowerShell не к чему прикладывать. Профиль не объявлен —
+ * плагин встроен в хост без службы профиля: на Windows рабочий стол при этом
+ * есть, поэтому возможность не запрещается.
+ * @param {object} [ctx]
+ * @returns {(capability: string|undefined) => boolean}
+ */
+function createCapabilityCheck(ctx) {
+  return (capability) => {
+    if (capability === undefined) return true
+    // Незнакомая возможность — отказ: список разрешённого, а не запрещённого.
+    if (!DESKTOP_CAPABILITIES.has(capability)) return false
+    if (process.platform !== 'win32') return false
+    const profile = hostProfileName(ctx)
+    return profile === '' || profile === 'desktop'
+  }
+}
+
+/**
+ * Рабочая папка ассистента: отдельный проект в сайдбаре, чтобы чаты ассистента
+ * не смешивались с остальными работами. Личных путей в коде нет: путь задаётся
+ * окружением, по умолчанию — папка «Ассистент» в документах пользователя.
+ */
+const ASSISTANT_WORKDIR_ENV = 'VOICE_ASSISTANT_WORKDIR'
+/** Значение по умолчанию, когда окружение ничего не задало. */
+const DEFAULT_ASSISTANT_WORKDIR = join(homedir(), 'Documents', 'Ассистент')
+
+/**
+ * Разобрать рабочую папку ассистента из окружения. Годится только непустой
+ * абсолютный путь: относительный зависит от текущего каталога хоста и превратил
+ * бы проект в случайное место на диске, поэтому он отбрасывается с
+ * предупреждением, а не «как-нибудь» разрешается.
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {{ dir: string, source: 'env'|'default', warning: string }}
+ */
+function resolveAssistantWorkdir(env = process.env) {
+  const requested = String(env[ASSISTANT_WORKDIR_ENV] ?? '').trim()
+  if (requested === '') return { dir: DEFAULT_ASSISTANT_WORKDIR, source: 'default', warning: '' }
+  if (!isAbsolute(requested)) {
+    return {
+      dir: DEFAULT_ASSISTANT_WORKDIR,
+      source: 'default',
+      warning: `${ASSISTANT_WORKDIR_ENV}: «${requested.slice(0, 200)}» — не абсолютный путь, взята папка по умолчанию`,
+    }
+  }
+  return { dir: requested, source: 'env', warning: '' }
+}
+
 /** Проект, к которому относится сессия ассистента: по нему её группирует сайдбар. */
-const ASSISTANT_WORKDIR = 'C:\\Ассистент'
+const ASSISTANT_WORKDIR = resolveAssistantWorkdir()
 
 /** Личность и поправки ассистента: хранятся локально и подмешиваются в промпт. */
 const DEFAULT_ASSISTANT = {
@@ -576,6 +705,15 @@ function sendFailure(response, error) {
 }
 
 /**
+ * Текст ошибки для журнала и статуса: без стека, но с причиной.
+ * @param {unknown} error
+ * @returns {string}
+ */
+function failureMessage(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
  * Answer an oversized body with 413 and only then close the socket. Returns
  * `false` for every other error so the route keeps its own error mapping.
  * @param {import('node:http').IncomingMessage} request
@@ -634,8 +772,9 @@ async function readJsonBody(request, response) {
 /**
  * Register the voice dialog endpoints and assistant-reply readback.
  * @param {import('@deepseek-ai/cordis').Context} ctx
- * @param {{ screenshot?: object, actionsLog?: object }} [options] - тестовые подстановки:
- *   `screenshot.powerShell` заменяет запуск PowerShell, `actionsLog` — файл журнала.
+ * @param {{ screenshot?: object, pcRead?: object, actionsLog?: object }} [options] - тестовые подстановки:
+ *   `screenshot.powerShell` и `pcRead.powerShell` заменяют запуск PowerShell,
+ *   `actionsLog` — файл журнала.
  */
 export function apply(ctx, options = {}) {
   mkdirSync(WORK_DIR, { recursive: true })
@@ -698,13 +837,138 @@ export function apply(ctx, options = {}) {
   const approvals = createApprovalStore()
   /** Журнал действий: кто, что, с каким исходом — append-only, см. lib/actions-log.js. */
   const actionsLog = options.actionsLog ?? createActionsLog()
+  /**
+   * Рабочая папка ассистента должна существовать до проекта в сайдбаре и до
+   * создания сессии: в свежем профиле папки ещё нет, а `agents.create` с
+   * несуществующим `cwd` не поднимется. Создаём рекурсивно и говорим об этом в
+   * журнале — пользователь должен видеть, откуда взялся каталог.
+   * @returns {boolean} существует ли папка после вызова
+   */
+  function ensureAssistantWorkdir() {
+    if (existsSync(ASSISTANT_WORKDIR.dir)) return true
+    try {
+      mkdirSync(ASSISTANT_WORKDIR.dir, { recursive: true })
+    } catch (error) {
+      try {
+        actionsLog.record({
+          tool: 'assistant-workdir',
+          tier: 'trivial',
+          ok: false,
+          latencyMs: 0,
+          initiator: 'ui',
+          result: `рабочая папка ассистента не создана: ${failureMessage(error)}`,
+        })
+      } catch { /* журнал не имеет права ломать загрузку плагина */ }
+      return false
+    }
+    try {
+      actionsLog.record({
+        tool: 'assistant-workdir',
+        tier: 'trivial',
+        ok: true,
+        latencyMs: 0,
+        initiator: 'ui',
+        result: `создана рабочая папка ассистента: ${ASSISTANT_WORKDIR.dir}`,
+      })
+    } catch { /* журнал не имеет права ломать загрузку плагина */ }
+    return true
+  }
+
+  ensureAssistantWorkdir()
+  // Отвергнутое значение окружения не должно теряться: в журнале — причина, в
+  // `/status` — то же предупреждение рядом с действующей папкой.
+  if (ASSISTANT_WORKDIR.warning !== '') {
+    try {
+      actionsLog.record({
+        tool: 'assistant-workdir',
+        tier: 'trivial',
+        ok: false,
+        latencyMs: 0,
+        initiator: 'ui',
+        result: ASSISTANT_WORKDIR.warning,
+      })
+    } catch { /* журнал не имеет права ломать загрузку плагина */ }
+  }
   /** Строка-диагностика заголовков `/pending` пишется один раз за процесс. */
   let uiProbeLogged = false
   /** Реестр инструментов: тиры, лимиты вывода, таймауты, запись в журнал. */
-  const toolbox = createToolbox({ log: actionsLog })
+  /**
+   * Блок-лист окон для PowerShell-скриптов ввода: одно место правды — `lib/pc/blocklist.js`,
+   * а скрипты читают его построчно. Пустой список для них значит «всё можно»,
+   * поэтому такой файл не пишется вовсе: сбой чтения или записи — это отказ в
+   * регистрации инструментов ввода, а не тихое «можно».
+   * @returns {{ file: string, patterns: number, error: string }} путь к файлу,
+   *   число загруженных подстрок и понятная причина отказа (пустая, когда всё в порядке)
+   */
+  function writeBlockedWindowList() {
+    let patterns
+    try {
+      patterns = blocklistPatterns()
+    } catch (error) {
+      return { file: '', patterns: 0, error: `блок-лист окон не прочитан: ${failureMessage(error)}` }
+    }
+    if (!Array.isArray(patterns) || patterns.length === 0) {
+      return { file: '', patterns: 0, error: 'блок-лист окон пуст: инструменты ввода не зарегистрированы' }
+    }
+    const target = join(DSH_HOME, 'voice-blocked.txt')
+    const temporary = `${target}.tmp`
+    try {
+      mkdirSync(dirname(target), { recursive: true })
+      // Временный файл и переименование: оборванная запись не оставит скрипту
+      // список короче настоящего.
+      writeFileSync(temporary, `${patterns.join('\n')}\n`, 'utf8')
+      renameSync(temporary, target)
+      return { file: target, patterns: patterns.length, error: '' }
+    } catch (error) {
+      try { rmSync(temporary, { force: true }) } catch { /* временного файла уже нет */ }
+      return { file: '', patterns: 0, error: `блок-лист окон не записан: ${failureMessage(error)}` }
+    }
+  }
+
+  /** Есть ли у этой сборки возможность: desktop-инструменты — только Windows и Desktop. */
+  const capabilityCheck = createCapabilityCheck(ctx)
+  const toolbox = createToolbox({ log: actionsLog, capability: capabilityCheck })
   // Первый инструмент волны: снимок экрана или окна — чтение, тир `trivial`.
   const screenshot = createScreenshotTool(options.screenshot)
   toolbox.registerTool(screenshot.spec, screenshot.execute)
+  // Волна J2, читающая половина: `pc_windows` — список окон (тир `trivial`),
+  // `pc_read_screen` — дамп структуры окна, `pc_locate` — поиск элемента,
+  // `pc_ocr` — текст с экрана. Последние три `low`, потому что читают чужой
+  // интерфейс, и все четыре уважают блок-лист окон (`isBlocked`) до запуска
+  // PowerShell.
+  for (const pcTool of createPcTools(options.pcRead)) {
+    toolbox.registerTool(pcTool.spec, pcTool.execute)
+  }
+  // Волна J2, ввод: клик, набор, клавиши, фокус окна и запуск приложения. Все они тира
+  // `medium`/`low`, то есть идут через политику подтверждений; блок-лист окон (банк,
+  // менеджеры паролей) уезжает PowerShell-скрипту файлом, чтобы правило жило в одном
+  // месте — `lib/pc/blocklist.js`. Без файла регистрации нет: пустой список скрипт
+  // прочитал бы как «можно всё».
+  const blocklistState = writeBlockedWindowList()
+  if (blocklistState.error === '') {
+    for (const inputTool of [
+      createClickTool({ blockFile: blocklistState.file }),
+      createTypeTool({ blockFile: blocklistState.file }),
+      createKeyTool({ blockFile: blocklistState.file }),
+      createFocusTool({ blockFile: blocklistState.file }),
+      createLaunchTool(),
+    ]) {
+      toolbox.registerTool(inputTool.spec, inputTool.execute)
+    }
+  } else {
+    // Понятная ошибка вместо тихого «можно»: причина — в журнале, а в `/status`
+    // видно `blocklist.loaded: false` и то же сообщение.
+    try {
+      actionsLog.record({
+        tool: 'blocklist',
+        tier: 'trivial',
+        ok: false,
+        latencyMs: 0,
+        initiator: 'ui',
+        result: blocklistState.error,
+      })
+    } catch { /* журнал не имеет права ломать загрузку плагина */ }
+  }
   // Политика разрешений для вызовов из модели: `trivial` проходит молча,
   // остальное — по памяти «всегда разрешаю/нет» или через очередь подтверждений.
   ctx.effect(() => ctx.on(
@@ -729,6 +993,110 @@ export function apply(ctx, options = {}) {
   // Id известен из файла ещё до возобновления: сессию могли открыть из
   // сайдбара, и тогда `agent/created` приходит раньше первого голосового запроса.
   let assistantSessionId = savedAssistantSession()
+  /**
+   * Что удалось сузить у голосовой сессии: `restrict` (штатное скрытие
+   * инструментов), `guard` (отказ по имени вызова) или оба. Видно в `/status` —
+   * по этому полю проверяется, что ограничение живо, а не только объявлено.
+   * @type {{ mode: string, sessionId: string, denied: string[] }}
+   */
+  let assistantTools = { mode: 'none', sessionId: '', denied: [] }
+  /** Снятие ограничений при выгрузке плагина: `restrict`/`guard` возвращают его. */
+  const assistantToolDisposers = []
+  /** Хэндл, для которого ограничения уже применены: второй раз не нужно. */
+  let assistantToolsHandle = null
+  /**
+   * Живые агенты по id сессии: стоп-кран адресует отмену тому чату, который
+   * человек видит на экране (`client.js` присылает его id в теле запроса).
+   * @type {Map<string, object>}
+   */
+  const liveAgents = new Map()
+
+  /**
+   * Запомнить агента по сессии: `agent/created` приходит с `{ agent, source,
+   * signal }`, старые сборки могли прислать сам агент.
+   * @param {unknown} payload
+   */
+  function rememberAgent(payload) {
+    const agent = payload?.agent ?? payload
+    if (agent === null || typeof agent !== 'object') return
+    const sessionId = String(agent?.id ?? payload?.session?.id ?? agent?.session?.id ?? '')
+    if (sessionId === '') return
+    liveAgents.set(sessionId, agent)
+  }
+
+  /**
+   * Забыть агента: `agent/disposed` объявляет `{ agent }`. Удаляем только тот же
+   * объект — сессию могли пересоздать, и новый агент должен остаться в реестре.
+   * @param {unknown} payload
+   */
+  function forgetAgent(payload) {
+    const agent = payload?.agent ?? payload
+    if (agent === null || typeof agent !== 'object') return
+    const sessionId = String(agent?.id ?? payload?.session?.id ?? agent?.session?.id ?? '')
+    if (sessionId === '') return
+    if (liveAgents.get(sessionId) === agent) liveAgents.delete(sessionId)
+  }
+
+  ctx.effect(() => ctx.on('agent/created', rememberAgent))
+  ctx.effect(() => ctx.on('agent/disposed', forgetAgent))
+
+  /**
+   * Сузить набор инструментов голосового ассистента: компьютер (`pc_*`) и чтение
+   * с поиском — да, запуск команд и запись файлов — нет.
+   *
+   * `tools.restrict({ deny })` — штатный путь, но имена он проверяет и на
+   * незнакомом бросает, поэтому список пробуется по одному: инструмента, которого
+   * в этой сборке нет, просто не существует, и это не ошибка. Поверх ставится
+   * `guard`: он не зависит от имён и отклоняет всё, чего нет в белом списке,
+   * поэтому новый опасный инструмент платформы не появится у голоса сам собой.
+   * Ограничение живёт на контексте агента, то есть не затрагивает чаты человека.
+   * @param {object} handle - ответ `agents.create` / `agents.resume`
+   * @returns {{ mode: string, sessionId: string, denied: string[] }}
+   */
+  function restrictAssistantTools(handle) {
+    const agent = handle?.agent ?? handle
+    const tools = agent?.ctx?.tools
+    const sessionId = String(agent?.id ?? handle?.session?.id ?? assistantSessionId ?? '')
+    /** @type {{ mode: string, sessionId: string, denied: string[] }} */
+    const state = { mode: 'none', sessionId, denied: [] }
+    if (tools === undefined || tools === null) return state
+    if (typeof tools.restrict === 'function') {
+      for (const name of ASSISTANT_DENIED_TOOLS) {
+        try {
+          const dispose = tools.restrict({ deny: [name] })
+          if (typeof dispose === 'function') assistantToolDisposers.push(dispose)
+          state.denied.push(name)
+          state.mode = 'restrict'
+        } catch { /* такого инструмента в этой сборке нет — и ладно */ }
+      }
+    }
+    if (typeof tools.guard === 'function') {
+      try {
+        const dispose = tools.guard((exec) => {
+          // Чужую сессию guard не трогает, даже если окажется общим: ограничение
+          // объявлено для голосового ассистента и только для него.
+          const target = String(exec?.agent?.id ?? exec?.agent?.session?.id ?? '')
+          if (target !== '' && state.sessionId !== '' && target !== state.sessionId) return undefined
+          const name = typeof exec?.name === 'string' ? exec.name : ''
+          if (name === '' || assistantToolAllowed(name)) return undefined
+          return `В голосовой сессии доступны только инструменты компьютера и чтение: «${name}» отключён.`
+        })
+        if (typeof dispose === 'function') assistantToolDisposers.push(dispose)
+        state.mode = state.mode === 'restrict' ? 'restrict+guard' : 'guard'
+      } catch { /* guard недоступен — остаётся restrict */ }
+    }
+    return state
+  }
+
+  /**
+   * Применить ограничения к свежему (или возобновлённому) хэндлу один раз.
+   * @param {object} handle
+   */
+  function applyAssistantToolPolicy(handle) {
+    if (handle === null || handle === undefined || handle === assistantToolsHandle) return
+    assistantToolsHandle = handle
+    assistantTools = restrictAssistantTools(handle)
+  }
 
   ctx.inject(['agents'], (scoped) => {
     agentsService = scoped.agents
@@ -752,7 +1120,7 @@ export function apply(ctx, options = {}) {
     const registry = scoped.workspaceRegistry
     void (async () => {
       try {
-        const project = await registry.create(ASSISTANT_WORKDIR, 'Ассистент')
+        const project = await registry.create(ASSISTANT_WORKDIR.dir, 'Ассистент')
         try { await project?.setTitle?.('Ассистент') } catch { /* имя уже верное */ }
       } catch { /* проект уже есть или папка недоступна */ }
     })()
@@ -798,6 +1166,9 @@ export function apply(ctx, options = {}) {
       assistantSessionId = saved
       try {
         assistantHandle = await agentsService.resume({ resumeSessionId: saved, agentOptions })
+        // Возобновлённая сессия — та же голосовая: ограничения ставятся заново,
+        // потому что живут они на контексте агента, а не в файле.
+        applyAssistantToolPolicy(assistantHandle)
         return assistantHandle
       } catch {
         // Возобновление не удалось: поднимаем новую сессию, файл с id не трогаем.
@@ -811,18 +1182,75 @@ export function apply(ctx, options = {}) {
     try {
       assistantHandle = await agentsService.create({
         sessionId,
-        meta: { cwd: ASSISTANT_WORKDIR },
+        meta: { cwd: ASSISTANT_WORKDIR.dir },
         agentOptions,
       })
     } catch (error) {
       assistantSessionId = ''
       throw error
     }
+    applyAssistantToolPolicy(assistantHandle)
     saveAssistantSession(sessionId)
     try {
       sessionTitleService?.rename?.(assistantHandle.session ?? sessionId, 'Ассистент')
     } catch { /* имя можно поменять вручную */ }
     return assistantHandle
+  }
+
+  /**
+   * Найти живого агента сессии: реестр пополняется `agent/created`, поэтому
+   * подходит и обычный чат, и сессия ассистента (её хэндл — запасной путь, если
+   * событие ещё не пришло).
+   * @param {string} sessionId
+   * @returns {object|undefined}
+   */
+  function liveAgentOf(sessionId) {
+    if (sessionId === '') return undefined
+    const known = liveAgents.get(sessionId)
+    if (known !== undefined) return known
+    if (sessionId === assistantSessionId) return assistantHandle?.agent ?? undefined
+    return undefined
+  }
+
+  /**
+   * Прервать текущий ход штатным способом DSH — `agent.cancel(cause)`: ровно это
+   * делает кнопка «Стоп» интерфейса (`@deepseek-ai/dsh-api-session-controller`,
+   * метод `cancel` → `agent.cancel({ kind: 'user' }, { keepInbox: true })`).
+   * Здесь `keepInbox` не ставится: стоп-кран гасит и очередь, а не только шаг.
+   *
+   * Ход, который не идёт, не прерывается: иначе ответ обещал бы остановку,
+   * которой не было. Сессия без id — сессия ассистента: раньше маршрут умел
+   * останавливать только её, и старые клиенты не присылают `sessionId`.
+   * @param {string} [requestedSession] - id сессии из тела запроса
+   * @returns {{ interrupted: boolean, session: string, reason: string }}
+   */
+  function interruptAssistantTurn(requestedSession = '') {
+    const session = requestedSession === '' ? String(assistantSessionId ?? '') : requestedSession
+    if (session === '') {
+      return { interrupted: false, session: '', reason: 'сессия ассистента не поднята' }
+    }
+    const agent = liveAgentOf(session)
+    if (agent === null || agent === undefined) {
+      return {
+        interrupted: false,
+        session,
+        reason: requestedSession === ''
+          ? 'сессия ассистента не поднята'
+          : `сессия ${session} не запущена: отменять нечего`,
+      }
+    }
+    if (typeof agent.cancel !== 'function') {
+      return { interrupted: false, session, reason: `у сессии ${session} нет штатного прерывания (agent.cancel)` }
+    }
+    if (agent.status !== 'running') {
+      return { interrupted: false, session, reason: `сессия ${session} не работает: ${String(agent.status ?? 'unknown')}` }
+    }
+    try {
+      agent.cancel({ kind: 'user' })
+      return { interrupted: true, session, reason: `ход сессии ${session} прерван` }
+    } catch (error) {
+      return { interrupted: false, session, reason: `прерывание хода не удалось: ${failureMessage(error)}` }
+    }
   }
 
   /**
@@ -1037,12 +1465,13 @@ export function apply(ctx, options = {}) {
    * @param {ReturnType<typeof parseVoiceDecision>} decision
    * @param {{ id: number, actionType: string, fingerprint?: string } | undefined} focus
    *   действие, чей вопрос был на экране (его `nonce` пришёл в запросе)
-   * @returns {{ applied: { id: number, status: string }[], remaining: number }}
+   * @param {string} [code] - код подтверждения: для тира `high` он обязателен
+   * @returns {{ applied: { id: number, status: string }[], remaining: number, wrongCode: boolean }}
    */
-  function applyVoiceDecision(decision, focus) {
+  function applyVoiceDecision(decision, focus, code = '') {
     const pending = approvals.listPending()
     const kind = decision.kind
-    if (kind === 'unknown') return { applied: [], remaining: pending.length }
+    if (kind === 'unknown') return { applied: [], remaining: pending.length, wrongCode: false }
     const approved = kind === 'approve' || kind === 'alwaysApprove'
     // «Всегда разрешай/нет» — это ещё и запись в память разрешений; «отмена»
     // и обычные «да/нет» память не трогают.
@@ -1067,11 +1496,15 @@ export function apply(ctx, options = {}) {
       else if (pending.length === 1) targets = pending
     }
     const applied = []
+    let wrongCode = false
     for (const action of targets) {
-      const outcome = approvals.decide({ id: action.id, approved, remember })
+      // Код передаётся каждому решению: для `high` он обязателен, остальные тиры
+      // его игнорируют. Неверный код вопрос не решает — тот остаётся ждать.
+      const outcome = approvals.decide({ id: action.id, nonce: action.nonce, code, approved, remember })
+      if (outcome.status === 'wrong-code') { wrongCode = true; continue }
       if (outcome.status === 'approved' || outcome.status === 'denied') applied.push({ id: action.id, status: outcome.status })
     }
-    return { applied, remaining: approvals.listPending().length }
+    return { applied, remaining: approvals.listPending().length, wrongCode }
   }
 
   /**
@@ -1236,6 +1669,37 @@ export function apply(ctx, options = {}) {
           voiceCatalog: SILERO_VOICES,
           recognizer: 'Whisper small int8 (sherpa-onnx)',
           assistantSessionId,
+          // Рабочая папка ассистента: откуда она взялась и что не так с
+          // окружением. Сам путь личный, поэтому отдаётся только локальному
+          // интерфейсу, как и остальной статус.
+          assistantWorkdir: {
+            dir: ASSISTANT_WORKDIR.dir,
+            source: ASSISTANT_WORKDIR.source,
+            warning: ASSISTANT_WORKDIR.warning,
+          },
+          // Возможности сборки: desktop-инструменты есть только у Windows в
+          // Desktop-оболочке, иначе они отвечают отказом, а не падают в PowerShell.
+          capabilities: {
+            platform: process.platform,
+            profile: hostProfileName(ctx),
+            desktop: capabilityCheck('desktop'),
+          },
+          // Блок-лист окон: сколько подстрок загружено (сам список не отдаётся) и
+          // почему инструменты ввода не зарегистрированы, если так вышло.
+          blocklist: {
+            loaded: blocklistState.file !== '',
+            patterns: blocklistState.patterns,
+            error: blocklistState.error,
+          },
+          // Чем именно сужены инструменты голосовой сессии: `restrict` и/или
+          // `guard`. По этому полю видно, что ограничение действительно
+          // применилось в этой сборке, а не только объявлено в настройках.
+          assistantTools: {
+            mode: assistantTools.mode,
+            sessionId: assistantTools.sessionId,
+            denied: assistantTools.denied.slice(),
+            allowed: ['pc_*', ...ASSISTANT_ALLOWED_TOOLS],
+          },
           hostAsr: {
             available: Boolean(hostSpeech),
             failures: hostSpeechFailures,
@@ -1254,7 +1718,11 @@ export function apply(ctx, options = {}) {
           // «всегда разрешать/запрещать» уже запомнено.
           approvals: approvals.summary(),
           // Инструменты и журнал: что зарегистрировано и куда пишутся действия.
-          tools: toolbox.list().map(tool => ({ name: tool.name, tier: tool.tier })),
+          // Тир показывается разрешённым для пустых аргументов: у инструментов с
+          // функцией тира это «обычный» вызов, а не строка-функция в JSON.
+          tools: toolbox.list().map(tool => ({ name: tool.name, tier: resolveTier(tool, {}) })),
+          // Сколько вызовов инструментов сейчас работает: стоп-кран гасит их.
+          activeTools: toolbox.activeCount(),
           actionsLog: actionsLog.file(),
         })
         } catch (error) {
@@ -1275,7 +1743,9 @@ export function apply(ctx, options = {}) {
         if (request.method !== 'GET') { sendJson(response, 405, { error: 'method not allowed' }); return }
         try {
           probeUiHeaders(request, context.uiEvidence ?? 'none')
-          sendJson(response, 200, { actions: approvals.listPending() })
+          // Код тира `high` уходит только сюда и только вместе с вопросом: это
+          // единственный экран, на котором человек видит, что подтверждает.
+          sendJson(response, 200, { actions: approvals.listPending({ codes: true }) })
         } catch (error) {
           sendFailure(response, error)
         }
@@ -1315,11 +1785,18 @@ export function apply(ctx, options = {}) {
             ? payload.via
             : (text !== '' ? 'voice' : 'click')
           const initiator = via === 'voice' ? 'voice' : 'ui'
+          // Код приходит полем или цифрами в самой фразе («да, 4821»). Для
+          // тира `high` без него «да» не считается ответом.
+          const code = decisionCode(payload, text)
           if (text !== '') {
-            const outcome = applyVoiceDecision(parseVoiceDecision(text), focus)
+            const outcome = applyVoiceDecision(parseVoiceDecision(text), focus, code)
+            if (outcome.wrongCode && outcome.applied.length === 0) {
+              sendJson(response, 409, { error: 'code required' })
+              return
+            }
             toolbox.grantApproved(outcome.applied, waiting)
             recordDecisions(outcome.applied, waiting, initiator, uiEvidence)
-            sendJson(response, 200, outcome)
+            sendJson(response, 200, { applied: outcome.applied, remaining: outcome.remaining })
             return
           }
           const id = Number(payload.id)
@@ -1328,13 +1805,79 @@ export function apply(ctx, options = {}) {
           // решают другой.
           if (id !== focus.id) { sendJson(response, 409, { error: 'stale action' }); return }
           if (typeof payload.approved !== 'boolean') { sendJson(response, 400, { error: 'approved is required' }); return }
-          const outcome = approvals.decide({ id, approved: payload.approved, remember: payload.remember === true })
+          const outcome = approvals.decide({
+            id,
+            nonce,
+            code,
+            approved: payload.approved,
+            remember: payload.remember === true,
+          })
+          // Неверный или отсутствующий код — это не «нет»: вопрос остаётся, а
+          // интерфейс показывает, что нужен код.
+          if (outcome.status === 'wrong-code') {
+            sendJson(response, 409, { error: 'code required' })
+            return
+          }
           const applied = outcome.status === 'approved' || outcome.status === 'denied'
             ? [{ id, status: outcome.status }]
             : []
           toolbox.grantApproved(applied, waiting)
           recordDecisions(applied, waiting, initiator, uiEvidence)
           sendJson(response, 200, { applied, remaining: approvals.listPending().length })
+        } catch (error) {
+          sendFailure(response, error)
+        }
+      },
+    },
+    {
+      // Стоп-кран: «стоп-стоп-стоп» или Ctrl+Alt+Esc. Четыре вещи разом — отменить
+      // все ожидающие подтверждения, погасить запущенные процессы инструментов,
+      // прервать текущий ход (иначе генерация ответа продолжится) и записать это
+      // в журнал. Ход прерывается у той сессии, которую человек видит: клиент
+      // присылает её id в `sessionId`; без него — сессия ассистента, как раньше.
+      // Токен обязателен: остановить ассистента может интерфейс человека, а не
+      // первый локальный процесс.
+      path: `${PREFIX}/stop`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') { sendJson(response, 405, { error: 'method not allowed' }); return }
+        if (!requireContentType(request, response, 'json')) return
+        try {
+          const body = await readJsonBody(request, response)
+          if (!body.ok) return
+          const payload = body.payload
+          // `sessionId` необязателен, но если пришёл — это id сессии, а не что
+          // угодно: по нему выбирается агент, которого надо остановить.
+          if (payload.sessionId !== undefined && (typeof payload.sessionId !== 'string' || payload.sessionId.trim() === '')) {
+            sendJson(response, 400, { error: 'sessionId must be a non-empty string' })
+            return
+          }
+          const requestedSession = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
+          const initiator = payload.via === 'voice' || payload.via === 'key' ? payload.via : 'ui'
+          const cancelled = approvals.cancelAll()
+          const killed = toolbox.abortAll()
+          const turn = interruptAssistantTurn(requestedSession)
+          // В журнале — сам факт остановки: по нему видно, почему действие не
+          // продолжилось, кто его остановил и чей ход прерван. Имя записи —
+          // `tool-cran` (FR-4); сессия и исход — в полях аргументов.
+          try {
+            actionsLog.record({
+              tool: 'tool-cran',
+              tier: 'trivial',
+              ok: true,
+              latencyMs: 0,
+              initiator,
+              args: { session: turn.session, interrupted: turn.interrupted },
+              result: `остановлено: отменено вопросов ${cancelled}, погашено процессов ${killed}, ход ${turn.interrupted ? 'прерван' : `не прерван (${turn.reason})`}`,
+            })
+          } catch { /* журнал не имеет права ломать остановку */ }
+          sendJson(response, 200, {
+            ok: true,
+            cancelled,
+            killed,
+            interrupted: turn.interrupted,
+            session: turn.session,
+            reason: turn.reason,
+          })
         } catch (error) {
           sendFailure(response, error)
         }
@@ -1360,7 +1903,10 @@ export function apply(ctx, options = {}) {
           // Маршрут не обходной путь: прямой вызов разрешён только `trivial`.
           // Если у снимка когда-нибудь поднимется тир, он пойдёт тем же путём,
           // что и инструмент у модели, — через подтверждение.
-          if (requiresApproval(toolbox.get('pc_screenshot'))) {
+          // Тир снимка зависит от аргументов: окно — чтение, весь рабочий стол —
+          // действие выше чтения. Спрашиваем про этот вызов, а не про инструмент
+          // вообще, иначе маршрут отказывал бы и на снимке одного окна.
+          if (requiresApproval(toolbox.get('pc_screenshot'), args)) {
             sendJson(response, 409, { error: 'approval required' })
             return
           }
@@ -1644,6 +2190,11 @@ export function apply(ctx, options = {}) {
   ctx.effect(() => () => {
     replies.clear()
     streamState.clear()
+    // Ограничения инструментов голосовой сессии снимаются вместе с плагином:
+    // агент мог остаться живым, а плагина, который их поставил, уже нет.
+    for (const dispose of assistantToolDisposers.splice(0)) {
+      try { dispose() } catch { /* ограничение уже снято */ }
+    }
     engine.dispose().catch(() => undefined)
   })
 }

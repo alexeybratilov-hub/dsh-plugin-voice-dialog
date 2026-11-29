@@ -1,0 +1,45 @@
+# Block list of window titles: one case-insensitive substring per line.
+#
+# This file is the table that screenshot.ps1, uia.ps1, ocr.ps1 and input.ps1
+# read. It mirrors BLOCKED_SUBSTRINGS in lib/pc/blocklist.js - that JS array is
+# the owner of the list, this file is its on-disk copy for the scripts, and
+# tests/pc-blocklist.test.js fails when the two drift apart.
+#
+# ASCII on purpose: Cyrillic is written as \uXXXX escapes, which every reader
+# decodes after reading the line. So the file survives any console code page.
+# '#' starts a comment line; empty lines are ignored.
+KeePass
+KeePassXC
+1Password
+Bitwarden
+LastPass
+Dashlane
+NordPass
+Keeper
+Enpass
+RoboForm
+Proton Pass
+Authenticator
+\u041c\u0435\u043d\u0435\u0434\u0436\u0435\u0440 \u043f\u0430\u0440\u043e\u043b\u0435\u0439
+Bank
+\u0411\u0430\u043d\u043a
+\u0421\u0431\u0435\u0440\u0431\u0430\u043d\u043a
+\u0422\u0438\u043d\u044c\u043a\u043e\u0444\u0444
+\u0422-\u0411\u0430\u043d\u043a
+\u0410\u043b\u044c\u0444\u0430-\u0411\u0430\u043d\u043a
+\u0412\u0422\u0411
+\u041f\u0421\u0411
+\u0422\u043e\u0447\u043a\u0430
+\u0413\u043e\u0441\u0443\u0441\u043b\u0443\u0433\u0438
+\u042eMoney
+QIWI
+PayPal
+Coinbase
+MetaMask
+Ledger
+Exodus
+Trust Wallet
+vault
+Vault
+Password
+Steam Guard

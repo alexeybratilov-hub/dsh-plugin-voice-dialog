@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
     // плашки или фразой `{ text, via: 'voice' }` — её разбирает хост.
     const PENDING_ROUTE = `${BASE}/pending`
     const DECISION_ROUTE = `${BASE}/decision`
+    const STOP_ROUTE = `${BASE}/stop`
     let apiToken = ''
     let handshakePending
     // Пока хост молчит, рукопожатие повторяем не чаще раза в 2 с: иначе при
@@ -258,6 +259,16 @@ window.__ModuleLoader__.load({
         expiresIn: 'ещё {s} с',
         tierHigh: 'Высокий риск',
         staleApproval: 'Вопрос устарел — показываю актуальный',
+        // Тир `high` подтверждается кодом: он показан крупно, его называют
+        // голосом или вводят кнопкой. Без кода «да» не отправляется.
+        codeLabel: 'Код',
+        codeHint: 'Назовите код из четырёх цифр или нажмите «Разрешить»',
+        codeRequired: 'Назовите код из четырёх цифр — без него не подтвержу',
+        shortcutStop: 'Голосовой ассистент: остановить всё',
+        stopCran: 'Остановил всё',
+        // Хост не подтвердил прерывание хода: остановлены только действия и
+        // очередь подтверждений, ответ в чате продолжается. Не обещаем больше.
+        stopCranActions: 'Остановил действия',
         listeningPrompts: [
           'Да, я вас слушаю.',
           'Вы что-то сказали?',
@@ -431,6 +442,16 @@ window.__ModuleLoader__.load({
         expiresIn: '{s}s left',
         tierHigh: 'High risk',
         staleApproval: 'That question expired — showing the current one',
+        // The `high` tier is confirmed with a code: shown large, spoken aloud or
+        // sent by the button. Without a code "yes" is not sent at all.
+        codeLabel: 'Code',
+        codeHint: 'Say the four-digit code or press "Allow"',
+        codeRequired: 'Say the four-digit code — I cannot confirm without it',
+        shortcutStop: 'Voice assistant: stop everything',
+        stopCran: 'Stopped everything',
+        // Host did not confirm interrupting the turn: only actions and the
+        // approval queue are stopped, the reply in the chat goes on.
+        stopCranActions: 'Stopped the actions',
         listeningPrompts: [
           'Yes, I am listening.',
           'Did you say something?',
@@ -1086,12 +1107,31 @@ window.__ModuleLoader__.load({
     /** Вводные слова, которые можно сказать перед именем. */
     const WAKE_LEAD_FILLERS = new Set(['ну', 'э', 'ээ', 'эээ', 'а', 'аа', 'так', 'вот', 'ага', 'угу', 'мм', 'ммм'])
 
-    /** Стоп-слова: «Валера, стоп» прекращает озвучку, ничего не записывая. */
-    const STOP_WORDS = new Set(['стоп', 'остановись', 'отмена', 'хватит', 'замолчи', 'тихо', 'прекрати'])
+    /**
+     * Стоп-слова, и их же хватает на фразу стоп-крана. Набор один на два
+     * смысла: «Валера, стоп» после имени гасит чтение и ничего не пишет в чат,
+     * а сказанное само по себе («стоп-стоп-стоп», «останови», «стой», «stop»,
+     * «cancel», «halt») — команда остановки, когда ассистент занят.
+     */
+    const STOP_WORDS = new Set([
+      'стоп', 'стой', 'остановись', 'останови', 'остановите', 'отмена',
+      'отмени', 'отмените', 'хватит', 'замолчи', 'тихо', 'прекрати',
+      'stop', 'cancel', 'halt',
+    ])
 
+    /**
+     * Это команда остановки? «Стоп-стоп-стоп» — та же команда, просто
+     * повторённая, поэтому принимается фраза, целиком собранная из стоп-слов.
+     * «Останови музыку» сюда не попадает: там есть слово, которого нет в наборе.
+     * Слова разбирает `decisionWords` — тот же разбор, что у ответов на
+     * подтверждение, чтобы нормализация была одна на весь клиент.
+     * @param {string} text
+     * @returns {boolean}
+     */
     function isStopPhrase(text) {
-      const words = String(text ?? '').toLowerCase().replace(/[^\p{L}\s]/gu, ' ').split(/\s+/).filter(Boolean)
-      return words.length === 1 && STOP_WORDS.has(words[0])
+      const words = decisionWords(text)
+      if (words.length === 0) return false
+      return words.every((word) => STOP_WORDS.has(word))
     }
 
     /** Случайная фраза-подсказка, когда имя услышали, а команду — нет. */
@@ -1297,6 +1337,10 @@ window.__ModuleLoader__.load({
         wakeFollowAttempts: 0,
         followUpListen: false,
         voiceTurn: false,
+        // Идёт ли ход отдельной сессии «Ассистент» и какой у неё id: по нему
+        // стоп-кран гасит именно её, а не простаивающий чат.
+        assistantTurn: false,
+        assistantSessionId: undefined,
         thinkCapture: undefined,
         thinkTimer: undefined,
         thinkBusy: false,
@@ -1403,6 +1447,91 @@ window.__ModuleLoader__.load({
           if (store.get().phase === 'speaking') store.set({ phase: 'idle', level: 0 })
           controller.notice(store.get().strings.stopped)
         },
+        /**
+         * Занят ли ассистент прямо сейчас: ждёт ответа на вопрос, выполняет ход
+         * или у него работает инструмент. Именно в этом состоянии «стоп» — это
+         * стоп-кран, а не слово в чате.
+         * @returns {boolean}
+         */
+        busyNow() {
+          if (liveApprovals(store.get()).length > 0) return true
+          if (runtime.pending !== undefined) return true
+          if (controller.assistantBusy()) return true
+          return controller.lastEnv?.running === true
+        },
+        /**
+         * Идёт ли ход отдельной сессии «Ассистент». В этом режиме текущий чат
+         * простаивает, поэтому «занят» определяется по ассистентскому ходу.
+         * @returns {boolean}
+         */
+        assistantBusy() {
+          return runtime.assistantTurn === true
+        },
+        /**
+         * Сессия, которую должно гасить стоп-краном. Сначала та, где реально
+         * идёт ход: ассистентская, затем ожидаемый ответ в чате. Если ход идёт
+         * в чате — его id; в покое — текущий чат, сессия идущей записи, затем
+         * последняя ассистентская. Пустая строка — идентификатор неизвестен,
+         * и тогда хосту его не отправляем.
+         * @returns {string}
+         */
+        currentSessionId() {
+          // Ход ассистентской сессии важнее чата: в этом режиме простаивает
+          // именно чат, и называть его нельзя — хост погасил бы не тот ход.
+          if (controller.assistantBusy()) {
+            // id ещё не пришёл (ответ /converse в пути): поле не отправляем,
+            // хост сам знает свою ассистентскую сессию.
+            return String(runtime.assistantSessionId ?? '')
+          }
+          const candidates = [
+            runtime.pending?.sessionId,
+            controller.lastEnv?.sessionId,
+            runtime.captureSession,
+            store.get().activeSession,
+            runtime.assistantSessionId,
+          ]
+          for (const value of candidates) {
+            const id = String(value ?? '')
+            if (id !== '') return id
+          }
+          return ''
+        },
+        /**
+         * Стоп-кран: попросить хост отменить ожидающие подтверждения, погасить
+         * запущенные процессы инструментов и прервать ход в названной сессии,
+         * затем остановить диалог. Ответ хоста не обязателен: остановка должна
+         * случиться даже при сбое сети. Текст плашки честный: «Остановил всё» —
+         * только когда хост подтвердил прерывание хода (`interrupted`), иначе
+         * «Остановил действия»: ответ в чате продолжается.
+         * @param {'voice'|'key'|'ui'} [via] - чем человек остановил
+         * @returns {Promise<boolean>}
+         */
+        async stopCran(via = 'ui') {
+          const strings = store.get().strings
+          // Хост гасит именно ту сессию, которую назвал клиент; без поля он
+          // работает по-старому (своя очередь действий).
+          const body = { via }
+          const sessionId = controller.currentSessionId()
+          if (sessionId !== '') body.sessionId = sessionId
+          let interrupted = false
+          try {
+            const response = await apiFetch(STOP_ROUTE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(8000),
+            })
+            if (response.ok) {
+              const value = await response.json().catch(() => undefined)
+              interrupted = value?.interrupted === true
+            }
+          } catch { /* остановка важнее отчёта о ней */ }
+          try { await controller.stopAll() } catch { /* уже остановлено */ }
+          // Очередь больше не ждёт ответа: показывать отменённый вопрос нельзя.
+          store.set({ pendingApprovals: [], approvalNote: '' })
+          controller.hudNote(interrupted ? strings.stopCran : strings.stopCranActions, 3000)
+          return true
+        },
         async refreshEngine() {
           try {
             const response = await apiFetch(`${BASE}/status`, { signal: AbortSignal.timeout(8000) })
@@ -1461,7 +1590,7 @@ window.__ModuleLoader__.load({
          * «Всегда разрешать». После ответа очередь перечитывается сразу, чтобы
          * плашка показала следующее действие, а не решённое.
          * @param {{ id: number, nonce?: string }} action ожидающее действие
-         * @param {{ approved: boolean, remember?: boolean }} answer
+         * @param {{ approved: boolean, remember?: boolean, code?: string }} answer
          * @returns {Promise<boolean>} true — хост принял решение
          */
         async decideApproval(action, answer) {
@@ -1470,6 +1599,10 @@ window.__ModuleLoader__.load({
           const approved = answer?.approved === true
           const remember = answer?.remember === true
           const body = { id: action.id, approved, remember, via: 'click' }
+          // Тир `high` подтверждается кодом из плашки: кнопка отправляет ровно
+          // тот код, который человек видит перед собой.
+          const code = typeof answer?.code === 'string' ? answer.code : action.code
+          if (typeof code === 'string' && code !== '') body.code = code
           // `nonce` привязывает ответ к показанному вопросу. Старый хост его не
           // присылает — тогда поля просто нет, и запрос остаётся прежним.
           if (typeof action.nonce === 'string' && action.nonce !== '') body.nonce = action.nonce
@@ -1484,6 +1617,13 @@ window.__ModuleLoader__.load({
             // хост показал другое действие). Перечитываем список, чтобы плашка
             // не висела с вопросом, на который нельзя ответить.
             if (response.status === 409) {
+              // Тот же 409 значит и «нужен код»: хост не принял «да» без него.
+              // Это не устаревший вопрос — очередь перечитывать незачем.
+              const value = await response.json().catch(() => ({}))
+              if (value?.error === 'code required') {
+                controller.approvalFailed(strings.codeRequired)
+                return false
+              }
               controller.approvalFailed(strings.staleApproval)
               await controller.refreshPending()
               return false
@@ -1511,7 +1651,16 @@ window.__ModuleLoader__.load({
           if (!looksLikeDecision(text)) return false
           const number = decisionTargetNumber(text)
           const target = number !== undefined ? (live[number - 1] ?? live[0]) : live[0]
+          // Код тира `high`: четыре цифры из фразы («да, 4821»). Без кода «да»
+          // не отправляется вовсе — лучше переспросить, чем показать ошибку
+          // хоста, который всё равно откажет.
+          const code = decisionCodeIn(text)
+          if (target?.requiresCode === true && code === '') {
+            controller.approvalFailed(store.get().strings.codeRequired)
+            return true
+          }
           const body = { text, via: 'voice' }
+          if (code !== '') body.code = code
           if (target && typeof target.nonce === 'string' && target.nonce !== '') body.nonce = target.nonce
           const strings = store.get().strings
           try {
@@ -2937,6 +3086,9 @@ window.__ModuleLoader__.load({
           const strings = store.get().strings
           const after = runtime.assistantSeq ?? 0
           store.set({ phase: 'thinking', transcript: text })
+          // Пока ход ассистентской сессии идёт, ассистент занят: «стоп» — это
+          // стоп-кран, а не слово в чат, и гасить надо именно эту сессию.
+          runtime.assistantTurn = true
           try {
             const response = await apiFetch(`${BASE}/converse`, {
               method: 'POST',
@@ -3011,10 +3163,19 @@ window.__ModuleLoader__.load({
           } catch {
             store.set({ phase: 'idle' })
             return false
+          } finally {
+            runtime.assistantTurn = false
           }
         },
         async submit(env, text, generation) {
           if (generation !== runtime.generation) return
+          // Стоп-кран: «стоп-стоп-стоп», «остановись», «отмена», когда ассистент
+          // действительно занят — работает инструмент или ждёт подтверждение.
+          // В покое это обычные слова, и они идут в чат как раньше.
+          if (isStopPhrase(text) && controller.busyNow()) {
+            await controller.stopCran('voice')
+            return
+          }
           // Ответ на подтверждение имеет приоритет над чатом: пока действие
           // ждёт, «да»/«нет» — это решение, а не сообщение. Незнакомая фраза
           // («открой блокнот») проверку не проходит и уходит в чат как раньше.
@@ -4142,6 +4303,8 @@ window.__ModuleLoader__.load({
     }
     // Фразы длиннее этого числа слов принимаются только с явным глаголом.
     const DECISION_MAX_WORDS = 4
+    // Код подтверждения: ровно четыре цифры в слове фразы.
+    const CODE_WORD = /^\d{4}$/
 
     /** Слова фразы в нижнем регистре без пунктуации и «ё». */
     function decisionWords(text) {
@@ -4158,10 +4321,24 @@ window.__ModuleLoader__.load({
       for (const word of words) {
         if (DECISION_CORE.has(word) || DECISION_FILLERS.has(word)) continue
         if (ORDINAL_WORDS[word] !== undefined) continue
+        // Код подтверждения («да, 4821») — часть ответа, а не команда.
+        if (CODE_WORD.test(word)) continue
         return false
       }
       if (words.length > DECISION_MAX_WORDS && !words.some((word) => DECISION_STRONG.has(word))) return false
       return words.some((word) => DECISION_CORE.has(word) || ORDINAL_WORDS[word] !== undefined)
+    }
+
+    /**
+     * Код подтверждения, названный цифрами. Словами («четыре восемь два один»)
+     * не разбираем: распознавание приходит цифрами, а угадывание кода опаснее
+     * повторного вопроса.
+     * @param {string} text
+     * @returns {string} четыре цифры или ''
+     */
+    function decisionCodeIn(text) {
+      const match = String(text ?? '').match(/(?<!\d)\d{4}(?!\d)/)
+      return match === null ? '' : match[0]
     }
 
     /**
@@ -4441,10 +4618,15 @@ window.__ModuleLoader__.load({
       const { action, number, extra, tier, seconds } = approval
       const high = tier === 'high'
       const note = String(props.note ?? '').trim()
+      // Код подтверждения тира `high`: хост отдаёт его только вместе с вопросом.
+      // Без кода вопрос тоже показывается — тогда человек видит подсказку, а не
+      // молча неработающую кнопку.
+      const code = typeof action.code === 'string' && /^\d{4}$/.test(action.code) ? action.code : ''
+      const needsCode = high && (action.requiresCode === true || code !== '')
       const warn = 'var(--dsw-alias-state-warn-primary)'
       /** Ответ на вопрос: одна кнопка — одно решение, без подтверждений. */
       const answer = (approved, remember) => {
-        void controller.decideApproval(action, { approved, remember })
+        void controller.decideApproval(action, { approved, remember, code })
       }
       const answerButton = (label, approved, remember, primary) => h('button', {
         type: 'button',
@@ -4518,6 +4700,28 @@ window.__ModuleLoader__.load({
         seconds !== undefined
           ? h('span', { 'data-vd-expires': String(seconds) }, fill(strings.expiresIn, seconds))
           : null)),
+      // Код и подсказка к нему — отдельной строкой и крупно: его читают с экрана
+      // и называют голосом, поэтому мелкий серый текст тут не годится.
+      needsCode
+        ? h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } },
+          h('span', {
+            'data-vd-approval-code-label': '',
+            style: { color: warn, fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em' },
+          }, strings.codeLabel),
+          code !== ''
+            ? h('span', {
+              'data-vd-approval-code': code,
+              style: {
+                fontWeight: 700, fontSize: 20, lineHeight: '24px',
+                fontVariantNumeric: 'tabular-nums', letterSpacing: '0.08em',
+              },
+            }, code)
+            : null,
+          h('span', {
+            'data-vd-approval-code-hint': '',
+            style: { color: 'var(--dsw-alias-label-secondary)', minWidth: 0 },
+          }, code === '' ? strings.codeRequired : strings.codeHint))
+        : null,
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
         answerButton(strings.approve, true, false, true),
         answerButton(strings.deny, false, false, false),
@@ -5053,6 +5257,44 @@ window.__ModuleLoader__.load({
           // Сервиса нет или команда отклонена: локальный обработчик, ровно один.
           window.addEventListener('keydown', hotkey)
           return () => { window.removeEventListener('keydown', hotkey) }
+        })
+
+        // Стоп-кран Ctrl+Alt+Esc: та же штатная команда платформы, что и у
+        // микрофона, поэтому она видна в справке DSH и переназначается. При
+        // отказе регистрации остаётся локальный обработчик — ровно один.
+        const stopHotkey = (event) => {
+          if (!event.ctrlKey || !event.altKey || event.code !== 'Escape') return
+          event.preventDefault()
+          void controller.stopCran('key')
+        }
+        ctx.effect(() => {
+          let disposeCommand
+          try {
+            const shortcuts = typeof ctx.get === 'function' ? ctx.get('shortcuts') : undefined
+            disposeCommand = shortcuts?.register({
+              id: 'voice-dialog.stop-cran',
+              label: () => controller.store.get().strings.shortcutStop,
+              aliases: ['voice', 'stop', 'assistant', 'cancel'],
+              defaults: {
+                'desktop:macos': { code: 'Escape', modifiers: ['primary', 'alt'] },
+                'desktop:windows': { code: 'Escape', modifiers: ['primary', 'alt'] },
+                'desktop:linux': { code: 'Escape', modifiers: ['primary', 'alt'] },
+                'web:macos': { code: 'Escape', modifiers: ['primary', 'alt'] },
+                'web:windows': { code: 'Escape', modifiers: ['primary', 'alt'] },
+                'web:linux': { code: 'Escape', modifiers: ['primary', 'alt'] },
+              },
+              // В поле ввода и на странице: остановить нужно успеть всегда.
+              regions: ['page', 'editable'],
+              modals: [],
+              resolve: () => ({
+                status: 'handled',
+                run: () => { void controller.stopCran('key') },
+              }),
+            })
+          } catch { disposeCommand = undefined }
+          if (typeof disposeCommand === 'function') return disposeCommand
+          window.addEventListener('keydown', stopHotkey)
+          return () => { window.removeEventListener('keydown', stopHotkey) }
         })
 
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
