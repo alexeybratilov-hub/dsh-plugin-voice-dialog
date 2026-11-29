@@ -6,11 +6,11 @@
 ## 1. Куда положить папку
 
 **Путь только ASCII, без кириллицы.** sherpa-onnx (C++) и torch читают путь в
-ANSI, поэтому `C:\Ассистент\voice-dialog` превращается для них в
+ANSI, поэтому `C:\<плагин>\voice-dialog` превращается для них в
 `C:\?????????\voice-dialog`, и плагин не находит модели.
 
 Хорошо: `C:\dsh-plugins\voice-dialog`, `D:\apps\voice-dialog`.
-Плохо: `C:\Ассистент\voice-dialog`, `C:\Users\Иван\…`.
+Плохо: `C:\<плагин>\voice-dialog`, `C:\Users\Иван\…`.
 
 Если папка всё же лежит в кириллице, плагин сам создаёт ASCII-джанкшен
 `%LOCALAPPDATA%\voice-dialog-engine` → `<плагин>\engine` и отдаёт движкам путь

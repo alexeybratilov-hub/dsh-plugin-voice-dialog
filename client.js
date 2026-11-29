@@ -18,10 +18,100 @@ window.__ModuleLoader__.load({
     // to the Host with its cookie, and the served Web page resolves the same
     // path against its own origin. No absolute host URL is needed.
     const BASE = '/voice-dialog'
+    // Хост даёт токен рукопожатием, а дальше требует его заголовком в каждом
+    // запросе: без x-voice-token маршруты /voice-dialog/* отвечают 401.
+    // Токен живёт в памяти загруженного модуля, поэтому после перезагрузки
+    // страницы рукопожатие выполняется заново.
+    const HANDSHAKE = `${BASE}/handshake`
+    // Очередь ожидающих подтверждений и ответ на них. Решение можно отдать
+    // двумя способами: телом `{ id, approved, remember, via: 'click' }` из
+    // плашки или фразой `{ text, via: 'voice' }` — её разбирает хост.
+    const PENDING_ROUTE = `${BASE}/pending`
+    const DECISION_ROUTE = `${BASE}/decision`
+    let apiToken = ''
+    let handshakePending
+    // Пока хост молчит, рукопожатие повторяем не чаще раза в 2 с: иначе при
+    // ~10 запросах/с на /wake каждая неудача превращалась бы в свой запрос.
+    const HANDSHAKE_BACKOFF_MS = 2000
+    let nextHandshakeAt = 0
+    // Строку «Переподключение…» знает контроллер: HTTP-слой текстов не держит.
+    let reconnectNotice = () => {}
+    let reconnectShown = false
+
+    /**
+     * Рукопожатие: единственный маршрут без токена. Любая ошибка проглатывается —
+     * вызывающий код просто не станет слать заведомо обречённый запрос.
+     * @returns {Promise<boolean>} true, когда токен есть
+     */
+    async function ensureToken() {
+      if (apiToken !== '') return true
+      // Параллельные вызовы ждут одно рукопожатие, а не устраивают гонку.
+      if (handshakePending) return handshakePending
+      if (Date.now() < nextHandshakeAt) return false
+      handshakePending = fetch(HANDSHAKE, { signal: AbortSignal.timeout(8000) })
+        .then((response) => (response.ok ? response.json() : undefined))
+        .then((value) => {
+          const token = typeof value?.token === 'string' ? value.token : ''
+          if (token === '') {
+            nextHandshakeAt = Date.now() + HANDSHAKE_BACKOFF_MS
+            return false
+          }
+          apiToken = token
+          nextHandshakeAt = 0
+          return true
+        })
+        .catch(() => {
+          nextHandshakeAt = Date.now() + HANDSHAKE_BACKOFF_MS
+          return false
+        })
+        .finally(() => { handshakePending = undefined })
+      return handshakePending
+    }
+
+    /**
+     * Псевдо-ответ для недоступного хоста: вызывающий код смотрит только на
+     * `ok`/`status`, а сами данные взять неоткуда.
+     * @returns {{ ok: false, status: number, json: () => Promise<{ error: string }> }}
+     */
+    function offlineResponse() {
+      return { ok: false, status: 503, json: async () => ({ error: 'offline' }) }
+    }
+
+    /**
+     * Запрос к хосту с токеном. На 401 берём токен заново и повторяем ровно
+     * один раз: старый токен мог протухнуть, а неверный адрес — нет.
+     * Заголовки и тело вызывающего сохраняются как есть, поэтому бинарные
+     * маршруты (/sample, /wake) остаются бинарными.
+     */
+    async function apiFetch(path, init) {
+      const request = (token) => {
+        const headers = new Headers(init?.headers ?? undefined)
+        if (token !== '') headers.set('x-voice-token', token)
+        return fetch(path, { ...init, headers })
+      }
+      // Без токена первый запрос всё равно получил бы 401: на /wake их до
+      // десяти в секунду, и каждый стоил бы лишнего круга до хоста.
+      if (apiToken === '' && !(await ensureToken())) return offlineResponse()
+      let response = await request(apiToken)
+      if (response.status !== 401) {
+        // Связь есть — при следующем обрыве сообщение о переподключении уместно.
+        reconnectShown = false
+        return response
+      }
+      apiToken = ''
+      const renewed = await ensureToken()
+      if (!renewed) return response
+      response = await request(apiToken)
+      // Повторное рукопожатие не помогло: один раз говорим пользователю.
+      if (response.status === 401 && !reconnectShown) {
+        reconnectShown = true
+        reconnectNotice()
+      }
+      return response
+    }
 
     const DICT = {
       ru: {
-        settingsNav: 'Голосовой диалог',
         assistantNav: 'Ассистент',
         assistantIntro: 'Личность, правила и все настройки голосового ассистента. Работает вне сессий: настройки общие для всего приложения.',
         personaTitle: 'Личность',
@@ -32,23 +122,25 @@ window.__ModuleLoader__.load({
         correctionsHint: 'По одной на строку. Это ваши коррекции поведения: «не заканчивай ответ вопросом», «сначала вывод, потом детали».',
         factsTitle: 'Что помнить о пользователе',
         factsHint: 'По одному факту в строке: имя, привычки, предпочтения. Эти строки попадают в системный промпт новых сессий.',
+        scopeTitle: 'Куда применять личность',
+        scopeAll: 'Во все новые чаты',
+        scopeAssistant: 'Только в сессию ассистента',
+        scopeOff: 'Выключить',
+        scopeHint: 'В обычных чатах ассистент говорит в текущей сессии; «только в сессию» оставит их без персоны, «выключить» убирает её везде.',
         saveProfile: 'Сохранить',
         profileSaved: 'Сохранено',
         profileError: 'Не удалось сохранить настройки ассистента.',
         voiceSectionTitle: 'Голос',
         title: 'Голосовой диалог',
         intro: 'Локальные распознавание и озвучка: звук не покидает этот компьютер. Выберите режим микрофона и способ ответа.',
-        defaultMode: 'Режим микрофона',
         modeNote: 'Микрофон слушает имя постоянно, но только когда включён: скажи «Валера» — начнётся распознавание команды. Морда капибары включает и выключает микрофон, и это состояние запоминается.',
-        modeContinuous: 'Непрерывный диалог',
-        modeHold: 'Удержание кнопки',
-        modeClick: 'Нажатие кнопки',
-        modeContinuousHint: 'Слушает после каждого ответа, пока не остановите.',
-        modeHoldHint: 'Говорите, пока держите микрофон; отпустите — отправка.',
-        modeClickHint: 'Одно нажатие — запись; следующая запись — новое нажатие.',
         reply: 'Ответ ассистента',
         replyVoice: 'Голосом',
         replyText: 'Только текстом',
+        speechStreamTitle: 'Начинать говорить, не дожидаясь конца ответа',
+        speechStreamOn: 'Включено',
+        speechStreamOff: 'Выключено',
+        speechStreamHint: 'Готовые фразы озвучиваются, пока ответ ещё печатается: первая фраза звучит почти сразу. Если выключено — сначала ждём ответ целиком.',
         language: 'Язык распознавания',
         langRu: 'Русский',
         langEn: 'Английский',
@@ -82,6 +174,9 @@ window.__ModuleLoader__.load({
         status: 'Состояние движков',
         statusAsr: 'Распознавание',
         statusTts: 'Озвучка',
+        // Режим распознавания: линия деградации видна сразу, без логов.
+        asrFast: 'Распознавание: быстрое',
+        asrSlow: 'Распознавание работает в медленном режиме',
         ready: 'готово',
         missing: 'не найдено',
         checking: 'проверяю…',
@@ -89,25 +184,26 @@ window.__ModuleLoader__.load({
         workerStopped: 'выключен',
         workerStarting: 'запускается',
         workerReady: 'готов',
-        listening: 'Слушаю…',
-        starting: 'Включаю микрофон…',
-        holdPrompt: 'Держите микрофон и говорите',
-        clickPrompt: 'Нажмите микрофон, чтобы начать',
-        transcribing: 'Распознаю…',
-        thinking: 'Думаю…',
-        speaking: 'Говорю…',
         idle: 'Голосовой режим выключен',
         stop: 'Остановить',
         mic: 'Голосовой ввод',
-        micStart: 'Начать голосовой ввод',
-        micStop: 'Остановить голосовой ввод',
         micOnTitle: 'Микрофон включён — выключить',
         micOffTitle: 'Микрофон выключен — включить',
+        // Капибара показывает не «включено/выключено», а что микрофон делает
+        // прямо сейчас: ждёт имя, пишет, распознаёт, ждёт ответа или читает.
+        micWaitingTitle: 'Жду имя — назовите кодовое слово',
+        micDeafTitle: 'Микрофон включён, но не слышу — переподключаюсь',
+        micPhaseTitles: {
+          starting: 'Включаю микрофон — говорите',
+          listening: 'Записываю — говорите',
+          transcribing: 'Распознаю запись',
+          thinking: 'Думаю над ответом',
+          speaking: 'Говорю ответ',
+        },
         micOffState: 'выключен — нажми капибару',
         samplesOn: 'Сохранять',
         samplesOff: 'Не сохранять',
         samplesHint: 'Локально сохраняет образцы речи для обучения своей модели имени: «Валера» — положительные, речь без имени — отрицательные.',
-        reading: 'Чтение',
         samplesStart: 'Запись голоса',
         samplesLabelName: 'Метка: имя',
         samplesLabelBackground: 'Метка: фон',
@@ -128,12 +224,10 @@ window.__ModuleLoader__.load({
         pendingQuestion: 'Ассистент ждёт ответа в диалоге — ответьте там, затем включите голосовой режим снова.',
         busy: 'Ассистент ещё отвечает — дождитесь ответа.',
         addedToDraft: 'Транскрипт добавлен в черновик — проверьте и отправьте вручную.',
-        tooLong: 'Слишком долгая запись — отменена.',
-        continuousOn: 'Непрерывный диалог включён',
-        continuousOff: 'Непрерывный диалог выключен',
+        tooLong: 'Запись слишком длинная — разделите её на части',
+        reconnect: 'Переподключение к ассистенту…',
         voiceOn: 'Ответы голосом',
         voiceOff: 'Ответы текстом',
-        mode: 'Режим',
         speedNote: 'Первое распознавание загружает модель (~3–5 с), дальше быстрее.',
         engineNote: 'Silero произносит русский текст локально: паузы и интонация следуют знакам препинания, ударения и «ё» расставляются сами. Других движков нет — английские слова читаются тем же голосом.',
         wakeTitle: 'Активация по имени',
@@ -143,6 +237,27 @@ window.__ModuleLoader__.load({
         wakeWordsLabel: 'Кодовые слова (через запятую)',
         wakeExample: 'валера, валерчик, валерий',
         wakeHeard: 'Услышал имя — говорите',
+        // Плашка в shell.overlay: короткие подписи фаз и событий (см. AssistantHud).
+        hudStarting: 'Включаю микрофон',
+        hudRecording: 'Записываю',
+        hudTranscribing: 'Распознаю',
+        hudThinking: 'Думаю',
+        hudSpeaking: 'Говорю',
+        hudHeard: 'Услышал',
+        hudMissed: 'Не расслышал — повторите',
+        shortcutMic: 'Голосовой ассистент: включить или выключить микрофон',
+        // Подтверждения действий: плашка с тремя ответами и голосовой ответ.
+        // `{n}` и `{s}` подставляются через `fill` — числа без склейки строк.
+        approve: 'Разрешить',
+        deny: 'Запретить',
+        alwaysAllow: 'Всегда разрешать',
+        pendingCount: 'и ещё {n}',
+        approved: 'Разрешено',
+        denied: 'Запрещено',
+        remembered: 'Больше не спрошу',
+        expiresIn: 'ещё {s} с',
+        tierHigh: 'Высокий риск',
+        staleApproval: 'Вопрос устарел — показываю актуальный',
         listeningPrompts: [
           'Да, я вас слушаю.',
           'Вы что-то сказали?',
@@ -158,12 +273,12 @@ window.__ModuleLoader__.load({
         bargeOn: 'Включено',
         bargeOff: 'Выключено',
         bargeOffHint: 'Прерывание выключено: остановить чтение можно только кнопкой.',
-        closePanel: 'Скрыть панель',
         followUpTitle: 'Слушать после ответа',
         followUpOff: 'Выключено',
         followUpShort: '3 секунды',
         followUpLong: '5 секунд',
         followUpHint: 'После ответа микрофон сам открывается на это время: следующий вопрос можно задать без имени, как в разговоре. Если за это время речи нет — микрофон закрывается и снова ждёт кодовое слово.',
+        // не используется: отдельная сессия отключена
         assistantSessionTitle: 'Отдельная сессия «Ассистент»',
         assistantSessionOn: 'Включено',
         assistantSessionOff: 'Выключено',
@@ -173,10 +288,8 @@ window.__ModuleLoader__.load({
         dictationSplit: 'По паузам',
         dictationWholeHint: 'Пишу до трёх минут, распознаю всю запись разом и отправляю одним сообщением. После долгой речи отправка ждёт паузу в 5 секунд, чтобы не рвать мысль; короткая команда уходит почти сразу.',
         dictationSplitHint: 'Старое поведение: короткая пауза (около секунды) завершает фразу и отправляет её отдельным сообщением.',
-        wakeNoEngine: 'Для активации по имени нужно локальное распознавание.',
       },
       en: {
-        settingsNav: 'Voice dialog',
         assistantNav: 'Assistant',
         assistantIntro: 'Personality, rules and every voice assistant setting. Applies to the whole application, not to a single session.',
         personaTitle: 'Personality',
@@ -187,23 +300,25 @@ window.__ModuleLoader__.load({
         correctionsHint: 'One per line. These are your behaviour corrections: "do not end an answer with a question", "conclusion first, details after".',
         factsTitle: 'What to remember about the user',
         factsHint: 'One fact per line: name, habits, preferences. These lines go into the system prompt of new sessions.',
+        scopeTitle: 'Where to apply the personality',
+        scopeAll: 'All new chats',
+        scopeAssistant: 'Assistant session only',
+        scopeOff: 'Turn off',
+        scopeHint: 'In regular chats the assistant speaks in your current session; "assistant session only" leaves those chats without the personality, "turn off" removes it everywhere.',
         saveProfile: 'Save',
         profileSaved: 'Saved',
         profileError: 'Could not save the assistant settings.',
         voiceSectionTitle: 'Voice',
         title: 'Voice dialog',
         intro: 'Local recognition and speech: audio never leaves this computer. Choose a microphone mode and how replies are delivered.',
-        defaultMode: 'Microphone mode',
         modeNote: 'The microphone listens for the name all the time, but only while it is on: say "Valera" and command recognition starts. The capybara face turns it on and off, and that choice is remembered.',
-        modeContinuous: 'Continuous dialog',
-        modeHold: 'Hold the button',
-        modeClick: 'Tap the button',
-        modeContinuousHint: 'Listens again after every answer until you stop it.',
-        modeHoldHint: 'Speak while holding; release to send.',
-        modeClickHint: 'One tap records; the next recording needs a new tap.',
         reply: 'Assistant reply',
         replyVoice: 'With voice',
         replyText: 'Text only',
+        speechStreamTitle: 'Start speaking before the answer is finished',
+        speechStreamOn: 'On',
+        speechStreamOff: 'Off',
+        speechStreamHint: 'Finished sentences are voiced while the answer is still being written: the first phrase sounds almost immediately. When off, the whole answer is spoken after it is complete.',
         language: 'Recognition language',
         langRu: 'Russian',
         langEn: 'English',
@@ -237,6 +352,8 @@ window.__ModuleLoader__.load({
         status: 'Engine status',
         statusAsr: 'Recognition',
         statusTts: 'Speech',
+        asrFast: 'Recognition: fast',
+        asrSlow: 'Recognition is running in slow mode',
         ready: 'ready',
         missing: 'missing',
         checking: 'checking…',
@@ -244,25 +361,24 @@ window.__ModuleLoader__.load({
         workerStopped: 'stopped',
         workerStarting: 'starting',
         workerReady: 'ready',
-        listening: 'Listening…',
-        starting: 'Starting microphone…',
-        holdPrompt: 'Hold the microphone and speak',
-        clickPrompt: 'Tap the microphone to start',
-        transcribing: 'Transcribing…',
-        thinking: 'Thinking…',
-        speaking: 'Speaking…',
         idle: 'Voice mode is off',
         stop: 'Stop',
         mic: 'Voice input',
-        micStart: 'Start voice input',
-        micStop: 'Stop voice input',
         micOnTitle: 'Microphone is on — turn off',
         micOffTitle: 'Microphone is off — turn on',
+        micWaitingTitle: 'Waiting for the name — say the wake word',
+        micDeafTitle: 'Microphone is on, but I cannot hear it — reconnecting',
+        micPhaseTitles: {
+          starting: 'Starting the microphone — speak',
+          listening: 'Recording — speak',
+          transcribing: 'Transcribing the recording',
+          thinking: 'Thinking about the answer',
+          speaking: 'Speaking the answer',
+        },
         micOffState: 'off — press the capybara',
         samplesOn: 'Save',
         samplesOff: 'Do not save',
         samplesHint: 'Stores speech samples locally to train a custom wake-word model: name utterances as positives, speech without the name as negatives.',
-        reading: 'Reading',
         samplesStart: 'Record voice',
         samplesLabelName: 'Label: name',
         samplesLabelBackground: 'Label: background',
@@ -283,12 +399,10 @@ window.__ModuleLoader__.load({
         pendingQuestion: 'The assistant is waiting in the conversation — answer there, then enable voice mode again.',
         busy: 'The assistant is still answering — wait for the reply.',
         addedToDraft: 'Transcript added to the draft — review and send it manually.',
-        tooLong: 'The recording was too long — cancelled.',
-        continuousOn: 'Continuous dialog on',
-        continuousOff: 'Continuous dialog off',
+        tooLong: 'Recording is too long — split it into parts',
+        reconnect: 'Reconnecting to the assistant…',
         voiceOn: 'Replies with voice',
         voiceOff: 'Replies as text',
-        mode: 'Mode',
         speedNote: 'The first recognition loads the model (~3–5 s), then it is faster.',
         engineNote: 'Silero speaks Russian locally: pauses and intonation follow the punctuation, and stress is placed automatically. There is no other engine — English words are read by the same voice.',
         wakeTitle: 'Wake word activation',
@@ -298,6 +412,25 @@ window.__ModuleLoader__.load({
         wakeWordsLabel: 'Wake words (comma separated)',
         wakeExample: 'valera, valerchik, valeriy',
         wakeHeard: 'Heard the name — go ahead',
+        hudStarting: 'Starting microphone',
+        hudRecording: 'Recording',
+        hudTranscribing: 'Transcribing',
+        hudThinking: 'Thinking',
+        hudSpeaking: 'Speaking',
+        hudHeard: 'Heard',
+        hudMissed: 'Did not catch that — please repeat',
+        shortcutMic: 'Voice assistant: turn the microphone on or off',
+        // Action approvals: the plate with three answers and the voice answer.
+        approve: 'Allow',
+        deny: 'Deny',
+        alwaysAllow: 'Always allow',
+        pendingCount: 'and {n} more',
+        approved: 'Allowed',
+        denied: 'Denied',
+        remembered: "Won't ask again",
+        expiresIn: '{s}s left',
+        tierHigh: 'High risk',
+        staleApproval: 'That question expired — showing the current one',
         listeningPrompts: [
           'Yes, I am listening.',
           'Did you say something?',
@@ -313,12 +446,12 @@ window.__ModuleLoader__.load({
         bargeOn: 'Enabled',
         bargeOff: 'Disabled',
         bargeOffHint: 'Interruption is off: only the stop button stops playback.',
-        closePanel: 'Hide panel',
         followUpTitle: 'Listen after the answer',
         followUpOff: 'Off',
         followUpShort: '3 seconds',
         followUpLong: '5 seconds',
         followUpHint: 'After a spoken answer the microphone opens for this window: ask the next question without the wake word, like in a conversation. If nothing is said, it closes and waits for the wake word again.',
+        // не используется: отдельная сессия отключена
         assistantSessionTitle: 'Separate "Assistant" session',
         assistantSessionOn: 'Enabled',
         assistantSessionOff: 'Disabled',
@@ -328,7 +461,6 @@ window.__ModuleLoader__.load({
         dictationSplit: 'Per pause',
         dictationWholeHint: 'Records up to three minutes, transcribes the whole take at once and sends it as one message. After a long stretch it waits for a 5-second pause so a thought is not cut; a short command goes out almost immediately.',
         dictationSplitHint: 'Old behaviour: a short pause (about a second) ends the phrase and sends it as a separate message.',
-        wakeNoEngine: 'Wake word activation needs local recognition.',
       },
     }
 
@@ -350,6 +482,44 @@ window.__ModuleLoader__.load({
     const TURN_TIMEOUT_MS = 240000
     const TURN_WATCHDOG_MS = 25000
     const EMPTY_LIMIT = 3
+    // Звук перед срабатыванием, который уже не попадёт в запись: детектор имени
+    // отвечает не мгновенно, и всё сказанное за это время надо приклеить вручную.
+    // Границы среза считаются от момента срабатывания модели (wakeHitAt), а не
+    // от активации: ответ хоста в режиме cli тянется секундами, и всё это время
+    // пользователь уже говорит команду (см. wakeLagMs).
+    const WAKE_PREFIX_TAIL_MS = 300
+    // Окно проверки распознаванием: имя могло прозвучать в пределах окна KWS
+    // (1,5 с анализа). Назад берём 2,5 с, вперёд — немного после активации:
+    // дальше идут слова команды, а не проверяемое имя.
+    const WAKE_VERIFY_LEAD_MS = 2500
+    const WAKE_VERIFY_TAIL_MS = 300
+    // Непроверенная активация: запись короче секунды — шум, а не команда.
+    const WAKE_UNVERIFIED_MIN_SECONDS = 1
+    // Зависший /wake раньше держал inFlight навсегда: детектор глухо стоял,
+    // а очередь кадров росла без границы.
+    const WAKE_TIMEOUT_MS = 3000
+    const WAKE_PENDING_LIMIT = 20
+    // Один звуковой сигнал на активацию: одно имя подтверждают несколько путей
+    // (поток KWS, срез буфера, финальный кусок) в пределах пары секунд.
+    const CHIME_GAP_MS = 1500
+    // Сколько микрофон должен молчать подряд, чтобы кнопка сказала «не слышу».
+    const WAKE_STALL_MS = 2000
+    // Предел текста в плашке: длинную фразу не показываем целиком.
+    const HUD_TEXT_LIMIT = 40
+    // Подтверждения: шаг опроса очереди и предел описания действия в плашке.
+    // Две секунды — компромисс между «вопрос видно сразу» и лишним трафиком;
+    // после любого решения список перечитывается вне очереди.
+    const PENDING_POLL_MS = 2000
+    const APPROVAL_TEXT_LIMIT = 120
+    // Ранняя озвучка: шаг опроса растущего текста и предел ожидания фразы.
+    // Ответ приходит дельтами, поэтому 300 мс — достаточный шаг.
+    const SPEECH_STREAM_POLL_MS = 300
+    // Сколько пустых ответов потока подряд терпим, прежде чем спросить
+    // авторитетный финал: платформа может не прислать ни одной дельты, и без
+    // этого запаса ответ не прозвучал бы вовсе.
+    const EMPTY_STREAM_POLLS = 2
+    // Очередь фраз, которую так и не закрыли, не должна держать ход вечно.
+    const SPEECH_QUEUE_IDLE_MS = 30000
 
     function defaultPreferences() {
       return {
@@ -358,23 +528,26 @@ window.__ModuleLoader__.load({
         // а запоминает последнее состояние пользователя.
         micOn: false,
         // Собирать образцы речи для обучения своей KWS-модели (локально).
-        collectSamples: true,
+        // По умолчанию выключено: запись голоса — только по явному согласию.
+        collectSamples: false,
         // Метка для кнопки «Запись голоса»: pos — имя, neg — речь без имени и фон.
         sampleLabel: 'pos',
         output: 'voice',
+        // Говорить по мере поступления текста: первая готовая фраза звучит,
+        // пока ответ ещё печатается, а не после финала.
+        speechStream: true,
         autoSpeakForeign: true,
         bargeIn: true,
         dictation: 'whole',
         followUp: 3000,
         assistantSession: false,
         wakeEnabled: true,
-        wakeWords: 'валера, валерчик, валерий',
+        wakeWords: 'валера',
         language: 'ru',
         tts: 'silero',
         voice: 'baya',
         speed: 100,
         pauses: 1,
-        browserVoice: '',
         sensitivity: 'normal',
         autoStop: true,
       }
@@ -386,25 +559,39 @@ window.__ModuleLoader__.load({
         const raw = localStorage.getItem(STORAGE_KEY)
         if (!raw) return base
         const parsed = JSON.parse(raw)
-        return {
+        // Кодовое слово теперь одно. Алиасы «валерчик» и «валерий» убраны по
+        // просьбе пользователя: озвучка произносит имя в ответе, микрофон ловит
+        // его из колонок и прерывает чтение. Старую строку мигрируем один раз.
+        const previousWords = String(parsed.wakeWords ?? '')
+        const normalized = previousWords.toLowerCase().replace(/\s+/g, ' ').trim()
+        const aliasesOnly = normalized === 'валера, валерчик, валерий' || normalized === 'валера,валерчик,валерий'
+        const loaded = {
           ...base,
           ...parsed,
           mode: MODES.includes(parsed.mode) ? parsed.mode : base.mode,
           output: parsed.output === 'text' ? 'text' : 'voice',
+          // Настройка включена по умолчанию: выключенной считаем только явную.
+          speechStream: parsed.speechStream !== false,
           language: ['ru', 'en', 'auto'].includes(parsed.language) ? parsed.language : base.language,
           tts: 'silero',
+          wakeWords: aliasesOnly ? 'валера' : (previousWords || base.wakeWords),
           bargeIn: parsed.bargeIn !== false,
           dictation: parsed.dictation === 'split' ? 'split' : 'whole',
           followUp: [0, 3000, 5000].includes(Number(parsed.followUp)) ? Number(parsed.followUp) : base.followUp,
           assistantSession: parsed.assistantSession === true,
           micOn: parsed.micOn === true,
-          collectSamples: parsed.collectSamples !== false,
+          // Старое значение по умолчанию было true, поэтому согласием считаем
+          // только явное true: иначе обновление тихо включило бы запись голоса.
+          collectSamples: parsed.collectSamples === true,
           sampleLabel: parsed.sampleLabel === 'neg' ? 'neg' : 'pos',
           voice: VOICES.includes(parsed.voice) ? parsed.voice : base.voice,
           speed: SPEEDS.includes(Number(parsed.speed)) ? Number(parsed.speed) : base.speed,
           pauses: PAUSES.includes(Number(parsed.pauses)) ? Number(parsed.pauses) : base.pauses,
           sensitivity: Object.prototype.hasOwnProperty.call(THRESHOLDS, parsed.sensitivity) ? parsed.sensitivity : base.sensitivity,
         }
+        // Миграцию сразу сохраняем: иначе старое значение вернётся при перезагрузке.
+        if (loaded.wakeWords !== previousWords) savePreferences(loaded)
+        return loaded
       } catch { return base }
     }
 
@@ -414,6 +601,17 @@ window.__ModuleLoader__.load({
 
     function stringsFor(localeId) {
       return String(localeId ?? '').toLowerCase().startsWith('ru') ? DICT.ru : DICT.en
+    }
+
+    /**
+     * Текст ошибки для интерфейса. Код состояния хоста показываем числом,
+     * сетевой сбой — своей фразой: английских подробностей в UI быть не должно.
+     */
+    function errorText(error, strings) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (/^\d{3}$/.test(message)) return `${strings.engineError}: ${message}`
+      if (error instanceof TypeError || /failed to fetch|networkerror/i.test(message)) return strings.network
+      return message === '' ? strings.engineError : message
     }
 
     function createStore(initial) {
@@ -536,7 +734,18 @@ window.__ModuleLoader__.load({
      * а не после обработки всего текста.
      */
     function splitSpeechBlocks(text, maxLength = 180) {
-      const sentences = String(text ?? '').split(/(?<=[.!?…])\s+/).filter(part => part.trim() !== '')
+      const source = String(text ?? '')
+      // Фразы режем по тем же границам, что и растущий текст: иначе «т. е.» и
+      // «А. С. Пушкин» разваливались бы на обрубки «т», «А», «С».
+      const sentences = []
+      let from = 0
+      for (const end of sentenceEnds(source)) {
+        const sentence = source.slice(from, end).trim()
+        if (sentence !== '') sentences.push(sentence)
+        from = end
+      }
+      const tail = source.slice(from).trim()
+      if (tail !== '') sentences.push(tail)
       const blocks = []
       let current = ''
       const flush = () => {
@@ -564,6 +773,115 @@ window.__ModuleLoader__.load({
       }
       flush()
       return blocks
+    }
+
+    /**
+     * Сокращения, после которых точка фразу не заканчивает: без них «т. е.»,
+     * «и т. д.», «др.», «напр.», «см.» уходили бы в синтез обрубками («т»,
+     * «д»). Инициалы («А. С. Пушкин») отсекаются правилом ниже: слева от точки
+     * должно стоять слово хотя бы из двух букв.
+     */
+    const SPEECH_ABBREVIATIONS = new Set([
+      'др', 'напр', 'см', 'стр', 'рис', 'им', 'проч', 'пр', 'ул', 'пл', 'гр',
+      'т', 'е', 'д', 'к', 'г', 'гг', 'млн', 'млрд', 'тыс', 'руб', 'коп',
+    ])
+
+    /**
+     * Заканчивает ли знак из `terminator` фразу в позиции `at`.
+     * `!`, `?` и `…` — всегда конец. Точка (или точки) — только если слева
+     * стоит слово хотя бы из двух букв и это не сокращение: «т. е.»,
+     * «и т. д.», «А. С. Пушкин» фразу не заканчивают.
+     * @param {string} source
+     * @param {number} at - позиция знака
+     * @param {string} terminator - сам знак (`.`/`!`/`?`/`…` и их пары)
+     * @returns {boolean}
+     */
+    function endsSentence(source, at, terminator) {
+      if (/[!?…]/.test(terminator)) return true
+      const word = /([\p{L}\p{N}]+)$/u.exec(source.slice(0, at))?.[1] ?? ''
+      return word.length >= 2 && !SPEECH_ABBREVIATIONS.has(word.toLowerCase())
+    }
+
+    /**
+     * Концы законченных фраз в тексте: позиции сразу после `.`, `!`, `?` или
+     * `…`, за которыми идёт пробел или конец строки. Внутри фразы (например
+     * «т.е.» без пробела) границы нет, поэтому обрубки в синтез не уходят.
+     * @param {string} text
+     * @returns {number[]}
+     */
+    function sentenceEnds(text) {
+      const source = String(text ?? '')
+      const ends = []
+      for (const match of source.matchAll(/[.!?…]+(?=\s|$)/g)) {
+        if (endsSentence(source, match.index, match[0])) ends.push(match.index + match[0].length)
+      }
+      return ends
+    }
+
+    /**
+     * Конец последней законченной фразы в тексте. `-1` — таких ещё нет.
+     * @param {string} text
+     * @returns {number}
+     */
+    function sentenceCut(text) {
+      const ends = sentenceEnds(text)
+      return ends.length > 0 ? ends[ends.length - 1] : -1
+    }
+
+    /**
+     * Длина общего начала двух строк.
+     * @param {string} left
+     * @param {string} right
+     * @returns {number}
+     */
+    function commonPrefixLength(left, right) {
+      const limit = Math.min(left.length, right.length)
+      let index = 0
+      while (index < limit && left[index] === right[index]) index += 1
+      return index
+    }
+
+    /**
+     * С какого места нового текста продолжать озвучку, если ответ переписан:
+     * с ближайшей границы предложения, а не с обрубка вроде «! Ну что.».
+     * Если границы после расхождения нет — хотя бы с начала слова.
+     * @param {string} source - новый текст
+     * @param {number} from - позиция, где тексты разошлись
+     * @returns {number}
+     */
+    function rewrittenStart(source, from) {
+      const rest = source.slice(from)
+      const edge = /[.!?…]+\s*/.exec(rest)
+      if (edge) return from + edge.index + edge[0].length
+      const word = /[\p{L}\p{N}]/u.exec(rest)
+      return word ? from + word.index : source.length
+    }
+
+    /**
+     * Порция растущего текста к озвучке: `said` — что уже отправлено в синтез,
+     * `chunk` — что отправляем сейчас. До финала отдаём только законченные
+     * фразы, на финале — весь остаток.
+     *
+     * Модель может переписать текст ответа: тогда держимся за общее начало и
+     * говорим только то, чего ещё не было. Без этого финал с другим текстом
+     * читался бы с начала и дублировал уже сказанное.
+     * @param {string} text - накопленный частичный (или финальный) текст
+     * @param {string} said - что уже ушло в синтез
+     * @param {{ final?: boolean }} [options]
+     * @returns {{ said: string, chunk: string }}
+     */
+    function earlySpeechStep(text, said, options = {}) {
+      const source = String(text ?? '')
+      const spoken = String(said ?? '')
+      // Переписанный текст: общее начало — единственное, что точно прозвучало.
+      const start = source.startsWith(spoken)
+        ? spoken.length
+        : rewrittenStart(source, commonPrefixLength(spoken, source))
+      if (start >= source.length) return { said: source, chunk: '' }
+      const rest = source.slice(start)
+      const cut = options.final === true ? rest.length : sentenceCut(rest)
+      if (cut <= 0) return { said: source.slice(0, start), chunk: '' }
+      return { said: source.slice(0, start + cut), chunk: rest.slice(0, cut) }
     }
 
     /** One microphone capture with a live level reading and 16 kHz PCM16 output. */
@@ -684,6 +1002,11 @@ window.__ModuleLoader__.load({
 
     function looksCanceled(error) {
       return error instanceof DOMException && error.name === 'AbortError'
+    }
+
+    /** Отказ по таймауту (AbortSignal.timeout): это зависший хост, а не отмена. */
+    function looksTimedOut(error) {
+      return error instanceof DOMException && error.name === 'TimeoutError'
     }
 
     /** Расстояние Левенштейна: распознавание может переставить или потерять букву. */
@@ -859,6 +1182,19 @@ window.__ModuleLoader__.load({
         level: 0,
         transcript: '',
         heardText: '',
+        // Подтверждённый текст имени: плашка показывает «Услышал: …».
+        wakeText: '',
+        // Короткое событие для плашки, которое не должно попадать в строку
+        // состояния настроек (например, «не расслышал»).
+        hudNote: '',
+        // Ожидающие подтверждения — снимок `GET /pending`, общий для плашки и
+        // для голосового решения. `approvalNow` — момент, на который плашка
+        // считает остаток времени; `approvalNote` — ошибка последнего ответа.
+        pendingApprovals: [],
+        approvalNow: 0,
+        approvalNote: '',
+        // Тумблер включён, а прослушивание не держится (см. refreshWakeHealth).
+        micStalled: false,
         wakeScore: 0,
         speakIndex: 0,
         speakTotal: 0,
@@ -885,11 +1221,27 @@ window.__ModuleLoader__.load({
         watchdogTimer: undefined,
         errorTimer: undefined,
         noticeTimer: undefined,
+        hudTimer: undefined,
+        // Опрос очереди подтверждений: один запрос за раз, и номер снимка,
+        // чтобы опоздавший ответ не перебил свежий.
+        pendingInFlight: false,
+        pendingSeq: 0,
+        approvalNoteTimer: undefined,
         audio: undefined,
         audioCancel: undefined,
         ttsAbort: undefined,
         transcribeAbort: undefined,
         speechCanceled: false,
+        // Ранняя озвучка: что уже ушло в синтез, сколько порций текста пришло
+        // и когда прозвучала первая фраза (диагностика `st=`).
+        spokenPrefix: '',
+        // Курсор потока ответа: `{ sessionId, attemptId, after, settled }`.
+        // Переживает ход: хост держит запись ответа ещё пять минут, и первый
+        // опрос нового хода не должен прочитать её заново.
+        streamCursor: { sessionId: '', attemptId: '', after: 0, settled: false },
+        earlyDeltas: 0,
+        earlyStartedAt: 0,
+        earlySpeechAt: 0,
         emptyAttempts: 0,
         foreignSession: '',
         wakeCapture: undefined,
@@ -900,13 +1252,32 @@ window.__ModuleLoader__.load({
         bargeCapture: undefined,
         bargeTimer: undefined,
         bargeBusy: false,
-        bargeTriggers: 0,
         wakeFollowUp: false,
         wakeChimed: false,
+        // Момент последнего сигнала «услышал имя»: один сигнал на активацию,
+        // даже если её подтвердили несколько путей подряд (поток, срез, финал).
+        chimeAt: 0,
         wakeFailNotified: false,
         wakeStarts: 0,
         wakeResponses: 0,
         wakeCalls: 0,
+        // Задержка ответа хоста на последний кусок имени: сколько звука ещё не
+        // проверено детектором и должно быть приклеено к началу записи.
+        wakeLagMs: 0,
+        // Сколько раз подряд /wake не ответил вовремя (при двух — перезапуск).
+        wakeStalls: 0,
+        // Момент срабатывания KWS: от него считаются окно проверки и префикс.
+        wakeHitAt: 0,
+        // Вердикт 'miss' при уже сказанной речи: запись не снимаем, а решаем по
+        // её длине — короткий шум тихо отбрасываем, длинное отправляем в чат.
+        wakeUnverified: false,
+        // Диагностика: сколько непроверенных команд отправлено (unv=) и сколько
+        // раз префикс признан подозрительным и не приклеен (preDrop=).
+        unvSends: 0,
+        preDrops: 0,
+        // Сколько звука в идущей записи уже признано речью и когда она началась.
+        recVoicedMs: 0,
+        recStartedAt: 0,
         // Кольцевой буфер последних 20 секунд: нарезка без остановки микрофона.
         wakeRing: { chunks: [], samples: 0, base: 0 },
         wakeSegs: 0,
@@ -921,12 +1292,16 @@ window.__ModuleLoader__.load({
         wakeFails: 0,
         stuckPhase: '',
         stuckSince: 0,
+        // С какого момента микрофон молчит подряд (для честного «не слышу»).
+        stalledSince: 0,
         wakeFollowAttempts: 0,
         followUpListen: false,
         voiceTurn: false,
         thinkCapture: undefined,
         thinkTimer: undefined,
         thinkBusy: false,
+        // Хост ответил 409: квота на образцы исчерпана, больше не отправляем.
+        sampleQuota: false,
       }
 
       const controller = {
@@ -972,29 +1347,202 @@ window.__ModuleLoader__.load({
         clearMessages() {
           clearTimeout(runtime.errorTimer)
           clearTimeout(runtime.noticeTimer)
-          store.set({ error: '', notice: '' })
+          clearTimeout(runtime.hudTimer)
+          store.set({ error: '', notice: '', hudNote: '' })
         },
         fail(message) {
           clearTimeout(runtime.noticeTimer)
           clearTimeout(runtime.errorTimer)
-          store.set({ error: message, notice: '', phase: 'idle' })
+          clearTimeout(runtime.hudTimer)
+          store.set({ error: message, notice: '', hudNote: '', phase: 'idle' })
           runtime.errorTimer = setTimeout(() => { store.set({ error: '' }) }, 10000)
         },
         notice(message) {
           clearTimeout(runtime.errorTimer)
           clearTimeout(runtime.noticeTimer)
-          store.set({ notice: message, error: '' })
+          clearTimeout(runtime.hudTimer)
+          store.set({ notice: message, error: '', hudNote: '' })
           runtime.noticeTimer = setTimeout(() => { store.set({ notice: '' }) }, 8000)
+        },
+        /**
+         * Подтверждённая активация по имени — единственная точка, где звучит
+         * сигнал «услышал». Одно и то же имя подтверждают несколько путей
+         * (поток KWS, срез буфера, финальный кусок, прерывание чтения), поэтому
+         * сигнал дедуплицирован по времени: один «динь» на одну активацию.
+         * Ложные срабатывания сюда не доходят — только подтверждённые.
+         * @param {string} [text] распознанное имя с командой
+         */
+        wakeConfirmed(text) {
+          const now = Date.now()
+          if (now - (runtime.chimeAt ?? 0) >= CHIME_GAP_MS) {
+            runtime.chimeAt = now
+            playChime()
+          }
+          store.set({ wakeText: hudSnippet(text) })
+          controller.notice(store.get().strings.wakeHeard)
+        },
+        /**
+         * Короткая плашка в shell.overlay: событие, которое не должно попадать
+         * в строку состояния настроек. Гаснет сама.
+         * @param {string} text
+         * @param {number} [milliseconds]
+         */
+        hudNote(text, milliseconds = 4000) {
+          clearTimeout(runtime.hudTimer)
+          const value = String(text ?? '')
+          store.set({ hudNote: value })
+          if (value === '') return
+          runtime.hudTimer = setTimeout(() => { store.set({ hudNote: '' }) }, milliseconds)
+        },
+        /**
+         * Кнопка «Стоп» в плашке: прерывает чтение ответа, не выключая микрофон
+         * и не снимая ожидание следующей команды.
+         */
+        stopReading() {
+          controller.stopSpeaking()
+          if (store.get().phase === 'speaking') store.set({ phase: 'idle', level: 0 })
+          controller.notice(store.get().strings.stopped)
         },
         async refreshEngine() {
           try {
-            const response = await fetch(`${BASE}/status`, { signal: AbortSignal.timeout(8000) })
+            const response = await apiFetch(`${BASE}/status`, { signal: AbortSignal.timeout(8000) })
             if (!response.ok) throw new Error(String(response.status))
             const value = await response.json()
             store.set({ engine: { ...value, checked: true } })
           } catch {
             store.set({ engine: { asr: false, tts: false, worker: 'stopped', mode: 'auto', checked: true } })
           }
+        },
+        /**
+         * Опросить очередь ожидающих подтверждений. Скрытая вкладка не
+         * опрашивается: вопрос всё равно никто не читает, а при возврате
+         * список обновляет обработчик видимости. Ответы устаревших запросов
+         * отбрасываются по номеру снимка.
+         * @returns {Promise<void>}
+         */
+        async refreshPending() {
+          if (isHidden()) return
+          if (runtime.pendingInFlight) return
+          runtime.pendingInFlight = true
+          const seq = ++runtime.pendingSeq
+          try {
+            const response = await apiFetch(PENDING_ROUTE, { signal: AbortSignal.timeout(8000) })
+            if (!response.ok) return
+            const value = await response.json()
+            if (seq !== runtime.pendingSeq) return
+            store.set({
+              pendingApprovals: Array.isArray(value?.actions) ? value.actions : [],
+              approvalNow: Date.now(),
+            })
+          } catch {
+            // Очередь — вспомогательная: молчим, следующий тик повторит.
+          } finally {
+            runtime.pendingInFlight = false
+          }
+        },
+        /** Короткий итог решения в плашке: «Разрешено», «Запрещено», «Больше не спрошу». */
+        approvalSummary(result) {
+          const strings = store.get().strings
+          if (result?.remember === true) { controller.hudNote(strings.remembered); return }
+          controller.hudNote(result?.approved === true ? strings.approved : strings.denied)
+        },
+        /**
+         * Ошибку ответа показываем в самой плашке: она приоритетнее общей
+         * строки ошибок, и без этого нажатие «молча» ничего бы не делало.
+         * @param {string} message
+         */
+        approvalFailed(message) {
+          clearTimeout(runtime.approvalNoteTimer)
+          store.set({ approvalNote: String(message ?? '') })
+          runtime.approvalNoteTimer = setTimeout(() => { store.set({ approvalNote: '' }) }, 6000)
+        },
+        /**
+         * Прямое решение из плашки: кнопки «Разрешить», «Запретить»,
+         * «Всегда разрешать». После ответа очередь перечитывается сразу, чтобы
+         * плашка показала следующее действие, а не решённое.
+         * @param {{ id: number, nonce?: string }} action ожидающее действие
+         * @param {{ approved: boolean, remember?: boolean }} answer
+         * @returns {Promise<boolean>} true — хост принял решение
+         */
+        async decideApproval(action, answer) {
+          if (!action || action.id === undefined) return false
+          const strings = store.get().strings
+          const approved = answer?.approved === true
+          const remember = answer?.remember === true
+          const body = { id: action.id, approved, remember, via: 'click' }
+          // `nonce` привязывает ответ к показанному вопросу. Старый хост его не
+          // присылает — тогда поля просто нет, и запрос остаётся прежним.
+          if (typeof action.nonce === 'string' && action.nonce !== '') body.nonce = action.nonce
+          try {
+            const response = await apiFetch(DECISION_ROUTE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(8000),
+            })
+            // 409 — вопрос на экране уже не тот, что в очереди (истёк срок или
+            // хост показал другое действие). Перечитываем список, чтобы плашка
+            // не висела с вопросом, на который нельзя ответить.
+            if (response.status === 409) {
+              controller.approvalFailed(strings.staleApproval)
+              await controller.refreshPending()
+              return false
+            }
+            if (!response.ok) throw new Error(String(response.status))
+            store.set({ approvalNote: '' })
+            await controller.refreshPending()
+            controller.approvalSummary({ approved, remember })
+            return true
+          } catch (error) {
+            controller.approvalFailed(errorText(error, strings))
+            return false
+          }
+        },
+        /**
+         * Голосовой ответ на подтверждение. Фразу разбирает хост; клиент
+         * проверяет её локально (иначе «да» ушло бы в чат) и прикладывает
+         * `nonce` названного действия, а без номера — первого ожидающего.
+         * @param {string} text распознанная фраза
+         * @returns {Promise<boolean>} true — фраза была ответом, а не командой
+         */
+        async answerByVoice(text) {
+          const live = liveApprovals(store.get())
+          if (live.length === 0) return false
+          if (!looksLikeDecision(text)) return false
+          const number = decisionTargetNumber(text)
+          const target = number !== undefined ? (live[number - 1] ?? live[0]) : live[0]
+          const body = { text, via: 'voice' }
+          if (target && typeof target.nonce === 'string' && target.nonce !== '') body.nonce = target.nonce
+          const strings = store.get().strings
+          try {
+            const response = await apiFetch(DECISION_ROUTE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(8000),
+            })
+            if (response.status === 409) {
+              controller.approvalFailed(strings.staleApproval)
+              await controller.refreshPending()
+            } else if (!response.ok) throw new Error(String(response.status))
+            const value = await response.json().catch(() => ({}))
+            const applied = Array.isArray(value?.applied) ? value.applied : []
+            store.set({ approvalNote: '' })
+            await controller.refreshPending()
+            if (applied.length > 0) {
+              const last = applied[applied.length - 1]
+              controller.approvalSummary({ approved: last?.status !== 'denied' })
+            }
+          } catch (error) {
+            controller.approvalFailed(errorText(error, strings))
+          }
+          // Команда была ответом: в чат она не уходит ни при ошибке, ни при
+          // непонятой хосту фразе. Возвращаемся в покой и снова слушаем имя.
+          runtime.followUpListen = false
+          runtime.wakeFollowAttempts = 0
+          runtime.wakeNextAt = Date.now() + 400
+          store.set({ phase: 'idle', level: 0 })
+          return true
         },
         observe(env) {
           if (!env || !env.sessionId) return
@@ -1086,7 +1634,7 @@ window.__ModuleLoader__.load({
           if (!runtime.wakeWarmed) {
             runtime.wakeWarmed = true
             // Готовим только распознавание: озвучка загрузится при первом ответе.
-            void fetch(`${BASE}/warm`, {
+            void apiFetch(`${BASE}/warm`, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ language: store.get().preferences.language, tts: false }),
@@ -1125,7 +1673,8 @@ window.__ModuleLoader__.load({
           if (runtime.wakeCapture !== capture) { await capture.dispose(); return }
           const captureStartedAt = Date.now()
           runtime.wakeStartedAt = captureStartedAt
-          store.set({ wakeListening: true })
+          // Новый цикл прослушивания: прошлое «Услышал: …» больше не актуально.
+          store.set({ wakeListening: true, wakeText: '' })
           runtime.wakeChimed = false
           runtime.wakeConfirm = 0
           runtime.wakeHost = undefined
@@ -1223,6 +1772,16 @@ window.__ModuleLoader__.load({
           let disposed = false
           let inFlight = false
           let pending = []
+          // Один сбой — ещё не повод мигать микрофоном; два подряд — переоткрываем
+          // прослушивание имени, иначе поток остаётся «включённым», но глухим.
+          const noteStall = () => {
+            runtime.wakeStalls += 1
+            if (runtime.wakeStalls < 2) return
+            runtime.wakeStalls = 0
+            if (disposed) return
+            void controller.stopWake(true)
+            setTimeout(() => { void controller.ensureWake() }, 600)
+          }
           // Кадры копятся в очередь и уходят слитно: звук не теряется, поэтому
           // кольцевой буфер идёт вровень с реальным временем.
           const flush = () => {
@@ -1238,57 +1797,92 @@ window.__ModuleLoader__.load({
               for (const part of parts) { body.set(part, at); at += part.length }
             }
             inFlight = true
-            fetch(`${BASE}/wake`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/octet-stream', 'x-wake-key': key },
-              body: body.buffer,
-            }).then((response) => (response.ok ? response.json() : undefined))
-              .then((value) => {
-                if (disposed || !value) return
-                runtime.wakeResponses += 1
-                const update = {
-                  text: typeof value.text === 'string' ? value.text : '',
-                  speech: value.speech === true,
-                  silenceMs: Number(value.silenceMs) || 0,
-                  spoken: value.spoken === true,
-                  score: Number.isFinite(Number(value.score)) ? Number(value.score) : undefined,
-                  level: runtime.wakeChunkLevel ?? 0,
-                  at: Date.now(),
-                }
-                if (update.text !== runtime.wakeLastText) {
-                  runtime.wakeLastText = update.text
-                  store.set({ heardText: update.text })
-                }
-                if (typeof onUpdate === 'function') { onUpdate(update); return }
-                runtime.wakeHost = update
-                // Своя KWS-модель: хост отдаёт вероятность имени на последних 1,5 с.
-                // Порог поднят до 0,9, а пограничные срабатывания требуют
-                // подтверждения вторым окном: одиночный «похожий» кусок
-                // фоновой речи больше не открывает запись.
-                const trigger = Math.max(0.9, Number(value.kws) > 0 ? Number(value.kws) : 0.9)
-                if (typeof value.score === 'number') store.set({ wakeScore: value.score })
-                if (typeof value.score === 'number' && value.score >= trigger && !runtime.wakeChimed) {
-                  const now = Date.now()
-                  const strong = value.score >= trigger + 0.06
-                  const previous = runtime.wakeConfirm ?? 0
-                  if (strong || (previous > 0 && now - previous >= 350 && now - previous <= 2000)) {
-                    runtime.wakeConfirm = 0
-                    runtime.wakeChimed = true
-                    runtime.wakeHits += 1
-                    runtime.wakeHitSource = 'kws'
-                    void controller.wakeActivate()
-                  } else if (previous === 0) {
-                    // Первое окно выше порога — ждём подтверждения, но не долго.
-                    runtime.wakeConfirm = now
-                    setTimeout(() => { if (runtime.wakeConfirm === now) runtime.wakeConfirm = 0 }, 2000)
+            const sentAt = Date.now()
+            try {
+              // Таймаут обязателен: без него зависший хост оставлял inFlight
+              // навсегда — прослушивание «включено», а детектор глухой.
+              apiFetch(`${BASE}/wake`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/octet-stream', 'x-wake-key': key },
+                body: body.buffer,
+                signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
+              }).then((response) => (response.ok ? response.json() : undefined))
+                .then((value) => {
+                  if (disposed) return
+                  // Ответ пришёл — серия зависаний прервана.
+                  runtime.wakeStalls = 0
+                  // Задержку ответа помним: именно столько речи сказано после
+                  // того куска, который хост сейчас разбирал.
+                  if (prefix === 'wake') runtime.wakeLagMs = Date.now() - sentAt
+                  if (!value) return
+                  runtime.wakeResponses += 1
+                  const update = {
+                    text: typeof value.text === 'string' ? value.text : '',
+                    speech: value.speech === true,
+                    silenceMs: Number(value.silenceMs) || 0,
+                    spoken: value.spoken === true,
+                    score: Number.isFinite(Number(value.score)) ? Number(value.score) : undefined,
+                    level: runtime.wakeChunkLevel ?? 0,
+                    at: Date.now(),
                   }
-                } else if (typeof value.score === 'number' && value.score < trigger * 0.9) {
-                  runtime.wakeConfirm = 0
-                }
-                if (update.text !== '') controller.wakePartial(update.text)
-              })
-              .catch(() => undefined)
-              .finally(() => { inFlight = false; if (pending.length > 0) flush() })
+                  if (update.text !== runtime.wakeLastText) {
+                    runtime.wakeLastText = update.text
+                    store.set({ heardText: update.text })
+                  }
+                  if (typeof onUpdate === 'function') { onUpdate(update); return }
+                  runtime.wakeHost = update
+                  // Своя KWS-модель: хост отдаёт вероятность имени на последних 1,5 с.
+                  // Порог поднят до 0,9, а пограничные срабатывания требуют
+                  // подтверждения вторым окном: одиночный «похожий» кусок
+                  // фоновой речи больше не открывает запись.
+                  // Порог 0,9: рабочая модель даёт на голос пользователя ~0,99,
+                  // запас есть, а фоновые похожие звуки ниже 0,9 почти не доходят.
+                  const trigger = Math.max(0.9, Number(value.kws) > 0 ? Number(value.kws) : 0.9)
+                  if (typeof value.score === 'number') store.set({ wakeScore: value.score })
+                  if (typeof value.score === 'number' && value.score >= trigger && !runtime.wakeChimed) {
+                    // Уровень звука должен быть речевым: модель иногда даёт 0,99
+                    // на тишине и шорохе, и это открывало запись в пустой комнате.
+                    const chunkLevel = Number(update.level)
+                    if (Number.isFinite(chunkLevel) && chunkLevel > 0 && chunkLevel < 0.008) {
+                      runtime.wakeQuietRejects = (runtime.wakeQuietRejects ?? 0) + 1
+                      return
+                    }
+                    const now = Date.now()
+                    const strong = value.score >= trigger + 0.06
+                    const previous = runtime.wakeConfirm ?? 0
+                    if (strong || (previous > 0 && now - previous >= 350 && now - previous <= 2000)) {
+                      runtime.wakeConfirm = 0
+                      runtime.wakeChimed = true
+                      // Отсчёт окна проверки и префикса — от срабатывания модели.
+                      runtime.wakeHitAt = now
+                      runtime.wakeHits += 1
+                      runtime.wakeHitSource = 'kws'
+                      runtime.wakeHitScore = value.score
+                      void controller.wakeActivate()
+                    } else if (previous === 0) {
+                      // Первое окно выше порога — ждём подтверждения, но не долго.
+                      runtime.wakeConfirm = now
+                      setTimeout(() => { if (runtime.wakeConfirm === now) runtime.wakeConfirm = 0 }, 2000)
+                    }
+                  } else if (typeof value.score === 'number' && value.score < trigger * 0.9) {
+                    runtime.wakeConfirm = 0
+                  }
+                  if (update.text !== '') controller.wakePartial(update.text)
+                })
+                .catch((error) => {
+                  // Таймаут отправит inFlight в finally, но поток к этому моменту
+                  // уже глухой. Два подряд — переоткрываем прослушивание имени.
+                  if (prefix !== 'wake' || !looksTimedOut(error)) return
+                  noteStall()
+                })
+                .finally(() => { inFlight = false; if (pending.length > 0) flush() })
+            } catch (error) {
+              // apiFetch бросил синхронно (нет AbortSignal.timeout, отвалился
+              // fetch): без сброса inFlight поток оставался «включённым», но
+              // глухим до конца сессии. Считаем это тем же зависанием.
+              inFlight = false
+              if (prefix === 'wake') noteStall()
+            }
           }
           processor.onaudioprocess = (event) => {
             if (disposed) return
@@ -1301,8 +1895,9 @@ window.__ModuleLoader__.load({
             runtime.wakePeak = peak
             const count = Math.max(1, Math.floor(input.length / ratio))
             // Микрофоны бывают тихими: подтягиваем уровень, иначе VAD и
-            // распознавание слышат шорох вместо речи.
-            const gain = peak > 1e-4 && peak < 0.15 ? Math.min(4, 0.15 / peak) : 1
+            // распознавание слышат шорох вместо речи. Цель — 0,22 по пику
+            // (раньше 0,15): пользователю приходилось говорить слишком громко.
+            const gain = peak > 1e-4 && peak < 0.22 ? Math.min(5, 0.22 / peak) : 1
             const pcm = new Int16Array(count)
             for (let index = 0; index < count; index += 1) {
               const from = Math.floor(index * ratio)
@@ -1329,8 +1924,15 @@ window.__ModuleLoader__.load({
             for (let index = 0; index < pcm.length; index += 1) sumSquares += pcm[index] * pcm[index]
             runtime.wakeChunkLevel = Math.sqrt(sumSquares / Math.max(1, pcm.length)) / 32767
             pending.push(pcm)
+            // Пока хост не ответил, очередь не должна расти без границы:
+            // при зависшем запросе это память до конца сессии. Старые кадры
+            // выбрасываем — свежий звук важнее для детектора.
+            if (pending.length > WAKE_PENDING_LIMIT) pending.shift()
             flush()
           }
+          // Полосовой фильтр отключён: после его появления поток микрофона
+          // перестал доходить до детектора (hit=0, brg best=0). Вернём, когда
+          // проверим, что он не глушит захват.
           source.connect(processor)
           processor.connect(context.destination)
           return () => {
@@ -1351,11 +1953,35 @@ window.__ModuleLoader__.load({
           if (!match.hit) return
           if (isStopPhrase(stripWakeFillers(match.rest))) return
           runtime.wakeChimed = true
+          runtime.wakeHitAt = Date.now()
           runtime.wakeHits += 1
           void controller.wakeActivate()
         },
 
-        /** Имя услышано — переключаемся с прослушивания на запись команды. */
+        /**
+         * Звучала ли в идущей записи речь. Нужно для вердикта 'miss': он
+         * приходит через 150 мс…4 с после активации — ровно тогда, когда
+         * человек уже договорил, и снимать запись вслепую нельзя.
+         * @returns {boolean}
+         */
+        recordingHasSpeech() {
+          const capture = runtime.capture
+          if (!capture) return false
+          if (runtime.recHost?.speech === true) return true
+          const threshold = THRESHOLDS[store.get().preferences.sensitivity] ?? THRESHOLDS.normal
+          const level = capture.amplitude()
+          if (Number.isFinite(level) && level >= threshold) return true
+          // Хост мог ещё не ответить: смотрим на накопленную речь в записи.
+          const elapsed = Date.now() - (runtime.recStartedAt || Date.now())
+          return elapsed > 1200 && (runtime.recVoicedMs ?? 0) > 500
+        },
+
+        /**
+         * Имя услышано — переключаемся с прослушивания на запись команды.
+         * Запись открывается сразу, а проверка распознаванием идёт параллельно:
+         * раньше её ждали, и всё сказанное после имени (150 мс…4 с, в режиме cli —
+         * секунды) пропадало — запись стартовала после ответа /transcribe.
+         */
         async wakeActivate() {
           if (runtime.wakeBusy) return
           if (runtime.capture) return
@@ -1365,20 +1991,89 @@ window.__ModuleLoader__.load({
           try {
             runtime.wakeFollowUp = true
             runtime.wakeFollowAttempts = 0
-            controller.notice(store.get().strings.wakeHeard)
-            // Только короткий хвост перед переключением: слова, сказанные
-            // до имени, в запись попадать не должны.
-            const elapsed = Date.now() - (runtime.wakeStartedAt || Date.now())
-            runtime.prefixPcm = controller.wakeSegmentWave({
-              startMs: Math.max(0, elapsed - 700),
-              endMs: elapsed,
+            // Хвост кольцевого буфера — единственный звук, которого в записи
+            // уже не будет: он прозвучал, пока хост разбирал последний кусок
+            // имени. Границы считаем от срабатывания модели (wakeHitAt):
+            // задержка ответа (wakeLagMs) — это уже сказанная речь, а 300 мс
+            // после попадания — то, что успело прозвучать до старта записи.
+            const startedAt = runtime.wakeStartedAt || Date.now()
+            const hitElapsed = Math.max(0, (runtime.wakeHitAt || Date.now()) - startedAt)
+            const prefixStartMs = Math.max(0, hitElapsed - (runtime.wakeLagMs ?? 0))
+            // Срез держим локально: startRecording открывает запись с чистого
+            // листа и стирает префикс от предыдущей команды.
+            const prefix = controller.wakeSegmentWave({
+              startMs: prefixStartMs,
+              endMs: hitElapsed + WAKE_PREFIX_TAIL_MS,
             })
-            // Имя услышано — это положительный образец для обучения KWS.
-            controller.collectSample(runtime.prefixPcm, true)
+            // Проверку запускаем до stopWake: срез буфера делается синхронно,
+            // а сам запрос к хосту идёт уже параллельно с записью. Любое
+            // попадание проверяем распознаванием: модель принимает имя от
+            // любого голоса, и фоновые «вроде имени» дают высокий score.
+            const verification = controller.verifyWakeAudio()
             await controller.stopWake()
-            await controller.startRecording(target)
+            // Даём Windows отпустить устройство: без паузы запись падала
+            // с «микрофон занят», и вызов терялся целиком.
+            await delay(150)
+            // quiet: ошибку микрофона покажем только если запись не встала вовсе.
+            await controller.startRecording(target, { quiet: true }).catch(() => undefined)
+            if (!runtime.capture) {
+              await delay(350)
+              await controller.startRecording(target, { quiet: true }).catch(() => undefined)
+            }
+            // Запись не встала — возвращаемся к прослушиванию имени, а не молчим.
+            if (!runtime.capture) {
+              runtime.wakeNextAt = Date.now() + 200
+              // Флаги продолжения ставит только вставшая запись: иначе пустой
+              // ход озвучил бы «да, я слушаю» и снова открыл микрофон.
+              runtime.wakeFollowUp = false
+              runtime.wakeFollowAttempts = 0
+              return
+            }
+            // Запись идёт — возвращаем префикс в состояние: его допишет finish,
+            // а вырезание ведущего имени уберёт слова, сказанные до него.
+            runtime.prefixPcm = prefix
+            runtime.prefixUsed = false
+            // Пока шла запись, команда могла уже закончиться и уйти в работу:
+            // тогда снимать нечего — лишний текст лучше потерянной команды.
+            const recordingGeneration = runtime.generation
+            const verdict = await verification
+            // Положительный образец для KWS пишем только при подтверждённом
+            // попадании: ложное срабатывание на чужую речь иначе попадает в
+            // обучающий набор и портит модель.
+            if (verdict === 'hit') controller.collectSample(prefix, true)
+            const stillRecording = runtime.capture !== undefined && runtime.generation === recordingGeneration
+            if (verdict === 'miss' && stillRecording) {
+              // Имени в проверочном окне не нашлось. Если человек уже говорит —
+              // это может быть искажённое имя («Валерий», «Валерия»), и снимать
+              // запись нельзя: потерянная команда хуже лишней. Решит finishCapture
+              // по длине записи. Тишина — доказательство чужой речи, её снимаем.
+              runtime.wakeAsrRejects = (runtime.wakeAsrRejects ?? 0) + 1
+              if (controller.recordingHasSpeech()) {
+                runtime.wakeUnverified = true
+                runtime.wakeFollowUp = false
+                runtime.wakeFollowAttempts = 0
+                return
+              }
+              runtime.wakeChimed = false
+              runtime.wakeHits = Math.max(0, runtime.wakeHits - 1)
+              runtime.wakeFollowUp = false
+              runtime.wakeFollowAttempts = 0
+              await controller.cancelListening()
+              // Человеку сказали не то, что услышали: плашка объясняет, почему
+              // запись не началась, и не трогает строку состояния настроек.
+              controller.hudNote(store.get().strings.hudMissed)
+              runtime.wakeNextAt = Date.now() + 300
+              return
+            }
+            // Имя подтверждено распознаванием: звуковой сигнал, «Услышал: …» и
+            // подпись фазы в плашке. Поток мог подтвердить его раньше — сигнал
+            // дедуплицирован по времени (CHIME_GAP_MS).
+            controller.wakeConfirmed(runtime.wakeVerifyText ?? runtime.wakeSegText ?? '')
           } finally {
             runtime.wakeBusy = false
+            // Прослушивание возвращаем уже без флага занятости: с ним ensureWake
+            // молчит, и микрофон остался бы закрытым до следующего клика.
+            if (!runtime.capture) void controller.ensureWake()
           }
         },
 
@@ -1399,16 +2094,20 @@ window.__ModuleLoader__.load({
          */
         collectSample(samples, hit) {
           if (store.get().preferences.collectSamples !== true) return
+          // Квота кончилась (хост ответил 409) — молча перестаём слать образцы.
+          if (runtime.sampleQuota) return
           if (!samples || samples.length < 16000 * 0.4) return
           const now = Date.now()
           if (now - (runtime.sampleAt ?? 0) < 1500) return
           runtime.sampleAt = now
           runtime.samplePosts = (runtime.samplePosts ?? 0) + 1
           try {
-            void fetch(`${BASE}/sample`, {
+            void apiFetch(`${BASE}/sample`, {
               method: 'POST',
-              headers: { 'content-type': 'audio/wav', 'x-sample-label': hit ? 'pos' : 'neg' },
+              headers: { 'content-type': 'audio/wav', 'x-sample-label': hit ? 'pos' : 'neg', 'x-sample-consent': '1' },
               body: samples instanceof Uint8Array ? samples : encodePcm16Wave(samples),
+            }).then((response) => {
+              if (response.status === 409) runtime.sampleQuota = true
             }).catch(() => undefined)
           } catch { /* сбор образцов не должен мешать активации */ }
         },
@@ -1479,16 +2178,18 @@ window.__ModuleLoader__.load({
             let at = 0
             for (const chunk of record.chunks) { merged.set(chunk, at); at += chunk.length }
             try {
-              const response = await fetch(`${BASE}/sample`, {
+              const response = await apiFetch(`${BASE}/sample`, {
                 method: 'POST',
                 headers: {
                   'content-type': 'audio/wav',
                   'x-sample-label': store.get().preferences.sampleLabel === 'neg' ? 'neg' : 'pos',
+                  'x-sample-consent': '1',
                 },
                 body: encodePcm16Wave(merged),
               })
-              if (!response.ok) throw new Error(String(response.status))
-              controller.notice(`${strings.samplesSaved}: ${seconds.toFixed(1)} с`)
+              if (response.status === 409) runtime.sampleQuota = true
+              else if (!response.ok) throw new Error(String(response.status))
+              else controller.notice(`${strings.samplesSaved}: ${seconds.toFixed(1)} с`)
             } catch {
               controller.notice(strings.samplesFailed)
             }
@@ -1524,6 +2225,49 @@ window.__ModuleLoader__.load({
           return written > 0 ? out.subarray(0, written) : undefined
         },
         /**
+         * Перепроверить попадание модели распознаванием: в окне вокруг самого
+         * попадания (2,5 с назад и 0,3 с после активации) должно звучать имя.
+         * Защита от ложных активаций на чужих фразах вроде «Алиса, выключи свет».
+         *
+         * Три исхода: 'hit' — имя в тексте есть, 'miss' — текста достаточно и
+         * имени в нём нет, 'unknown' — проверить не удалось (пусто, ошибка,
+         * таймаут). Доказательством шума считается только 'miss': на 'unknown'
+         * запись не отменяем, иначе живой вызов терялся.
+         * @returns {Promise<'hit' | 'miss' | 'unknown'>}
+         */
+        async verifyWakeAudio() {
+          try {
+            const startedAt = runtime.wakeStartedAt || Date.now()
+            const hitElapsed = Math.max(0, (runtime.wakeHitAt || Date.now()) - startedAt)
+            // Окно считаем от попадания, а не от активации: слабое срабатывание
+            // ждёт подтверждения вторым окном до 2 с, и имя оказывалось за
+            // границей прежних 2,2 с — отсюда ложный 'miss' на живой команде.
+            const activateElapsed = Math.max(hitElapsed, Date.now() - startedAt)
+            const samples = controller.wakeSegmentWave({
+              startMs: Math.max(0, hitElapsed - WAKE_VERIFY_LEAD_MS),
+              endMs: activateElapsed + WAKE_VERIFY_TAIL_MS,
+            })
+            if (!samples || samples.length < 16000 * 0.4) return 'unknown'
+            const response = await apiFetch(`${BASE}/transcribe`, {
+              method: 'POST',
+              headers: { 'content-type': 'audio/wav', 'x-voice-language': store.get().preferences.language },
+              body: encodePcm16Wave(samples),
+              signal: AbortSignal.timeout(4000),
+            })
+            if (!response.ok) return 'unknown'
+            const payload = await response.json().catch(() => ({}))
+            const text = String(payload.text ?? '').trim()
+            runtime.wakeVerifyText = text.slice(0, 40)
+            // Пустой ответ — это сбой распознавания, а не доказательство шума:
+            // иначе живой вызов терялся (asr=9 при девяти «Валер» подряд).
+            if (text.length < 3) return 'unknown'
+            return matchWakePhrase(text, store.get().preferences.wakeWords, { anywhere: true }).hit ? 'hit' : 'miss'
+          } catch {
+            // Распознавание недоступно — не мешаем активации.
+            return 'unknown'
+          }
+        },
+        /**
          * Разобрать фразу из буфера, НЕ закрывая микрофон: если имени нет —
          * прослушивание продолжается тем же потоком (Windows не мигает).
          */
@@ -1550,7 +2294,7 @@ window.__ModuleLoader__.load({
               controller.notice(store.get().strings.stopped)
               return
             }
-              controller.notice(store.get().strings.wakeHeard)
+            controller.wakeConfirmed(rest !== '' ? rest : text)
             const target = controller.lastEnv
             if (!target) return
             if (rest !== '') {
@@ -1566,46 +2310,10 @@ window.__ModuleLoader__.load({
             runtime.wakeBusy = false
           }
         },
-        async finishWake(capture, env, segment) {
-          clearInterval(runtime.wakeVadTimer)
-          if (runtime.wakeCapture !== capture) return
-          runtime.wakeCapture = undefined
-          store.set({ wakeListening: false, level: 0 })
-          runtime.wakeBusy = true
-          runtime.wakeNextAt = Date.now() + 1500
-          try {
-            const result = await capture.stop().catch(() => undefined)
-            if (!result || result.seconds < 0.25) return
-            const wave = segment ? trimWave(result.wave, segment.startMs, segment.endMs) : result.wave
-            const text = await controller.transcribeWake(wave)
-            const match = matchWakePhrase(text, store.get().preferences.wakeWords)
-            if (!match.hit) return
-            const rest = stripWakeFillers(match.rest)
-            if (isStopPhrase(rest)) {
-              controller.notice(store.get().strings.stopped)
-              return
-            }
-            // Поток уже мог подать сигнал, как только услышал имя.
-              controller.notice(store.get().strings.wakeHeard)
-            const target = controller.lastEnv ?? env
-            if (!target) return
-            if (rest !== '') {
-              if (store.get().phase !== 'idle' || runtime.pending) return
-              controller.submit(target, rest, runtime.generation)
-              return
-            }
-            runtime.wakeFollowUp = true
-            runtime.wakeFollowAttempts = 0
-            await controller.startRecording(target)
-          } finally {
-            runtime.wakeBusy = false
-            runtime.wakeNextAt = Date.now() + 60
-          }
-        },
         /** Локальное распознавание короткого фрагмента для активации. */
         async transcribeWake(wave) {
           try {
-            const response = await fetch(`${BASE}/transcribe`, {
+            const response = await apiFetch(`${BASE}/transcribe`, {
               method: 'POST',
               headers: { 'content-type': 'audio/wav', 'x-voice-language': store.get().preferences.language },
               body: wave,
@@ -1615,40 +2323,6 @@ window.__ModuleLoader__.load({
             const payload = await response.json().catch(() => ({}))
             return String(payload.text ?? '')
           } catch { return '' }
-        },
-        /**
-         * Вероятность имени на готовой WAV-записи через ту же KWS-модель,
-         * что слушает микрофон. Нужна для прерывания во время чтения: короткое
-         * «Валера» распознаватель часто не берёт, а модель слышит уверенно.
-         */
-        async scoreWave(wave) {
-          try {
-            const bytes = new Uint8Array(wave instanceof ArrayBuffer ? wave : await wave.arrayBuffer())
-            // Ищем data-чанк: заголовок WAV может быть длиннее 44 байт.
-            let offset = -1
-            let length = 0
-            for (let index = 12; index + 8 <= bytes.length;) {
-              const id = String.fromCharCode(bytes[index], bytes[index + 1], bytes[index + 2], bytes[index + 3])
-              const size = bytes[index + 4] | (bytes[index + 5] << 8) | (bytes[index + 6] << 16) | (bytes[index + 7] << 24)
-              if (id === 'data') { offset = index + 8; length = Math.min(size, bytes.length - offset); break }
-              index += 8 + size + (size % 2)
-            }
-            if (offset < 0 || length <= 0) return undefined
-            // KWS-модель смотрит окно 1,5 с: короткий кусок добиваем тишиной.
-            const target = 16000 * 2 * 1.5
-            const pcm = new Uint8Array(Math.max(length, target))
-            pcm.set(bytes.subarray(offset, offset + length))
-            const response = await fetch(`${BASE}/wake`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/octet-stream', 'x-wake-key': `barge-${Date.now()}` },
-              body: pcm.buffer,
-              signal: AbortSignal.timeout(8000),
-            })
-            if (!response.ok) return undefined
-            const value = await response.json().catch(() => ({}))
-            const score = Number(value.score)
-            return Number.isFinite(score) ? score : undefined
-          } catch { return undefined }
         },
         /** Слушать имя, пока модель думает: можно обратиться, не дожидаясь ответа. */
         async startThinkListen() {
@@ -1725,7 +2399,7 @@ window.__ModuleLoader__.load({
               controller.notice(store.get().strings.stopped)
               return
             }
-            controller.notice(store.get().strings.wakeHeard)
+            controller.wakeConfirmed(rest !== '' ? rest : text)
             const env = controller.lastEnv
             if (rest === '' || !env) return
             if (store.get().preferences.assistantSession === true) {
@@ -1742,31 +2416,6 @@ window.__ModuleLoader__.load({
             runtime.thinkBusy = false
             if (store.get().phase === 'thinking') setTimeout(() => { void controller.startThinkListen() }, 500)
           }
-        },
-        /** Пауза и продолжение звучащего ответа. */
-        pauseSpeaking() {
-          const context = runtime.audioContext
-          if (!context || context.state !== 'running') return
-          if (runtime.audio) runtime.audio.paused = true
-          context.suspend().catch(() => undefined)
-        },
-        resumeSpeaking() {
-          const context = runtime.audioContext
-          if (context) {
-            if (runtime.audio) runtime.audio.paused = false
-            context.resume().catch(() => undefined)
-            return
-          }
-          const audio = runtime.audio
-          if (!audio || !audio.paused) return
-          audio.play().catch(() => undefined)
-          // Если браузер не дал продолжить (или элемент завис), не оставляем
-          // фазу «говорю» навсегда: завершаем воспроизведение, чтобы вернуться в idle.
-          setTimeout(() => {
-            if (runtime.audio !== audio) return
-            if (!audio.paused) return
-            runtime.audioCancel?.(new DOMException('canceled', 'AbortError'))
-          }, 1500)
         },
         /** Слушать кодовое слово во время чтения: только «Валера», как Алиса. */
         async startBarge() {
@@ -1794,6 +2443,7 @@ window.__ModuleLoader__.load({
           runtime.bargeError = ''
           runtime.bargeEcho = 0
           runtime.bargeEchoGain = undefined
+          runtime.bargeLevel = 0
           runtime.bargeHistory = []
           // Оцениваем эхо по первым ~800 мс, пока человек молчит: в микрофоне
           // сейчас только мой голос из колонок. Этот коэффициент помогает
@@ -1804,21 +2454,30 @@ window.__ModuleLoader__.load({
               clearInterval(runtime.bargeTimer)
               return
             }
-            const level = capture.amplitude()
+            // Уровень берём из того же потока, что слышит модель: анализатор
+            // на этом захвате иногда молчит и отдаёт нули.
+            const level = runtime.bargeLevel || capture.amplitude()
             runtime.bargePeak = Math.max(runtime.bargePeak ?? 0, level)
             const output = controller.outputLevel()
             const history = runtime.bargeHistory
-            history.push([level, output])
+            // Коэффициент эха оцениваем только на громком чтении: на тишине
+            // получалось 0.001, и фильтр собственного голоса не работал —
+            // из-за этого чтение прерывалось своим же звуком из колонок.
+            if (output >= 0.02) history.push([level, output])
             if (history.length > 40) history.shift()
-            if (runtime.bargeEchoGain === undefined && history.length >= 6) {
+            if (history.length >= 6) {
               let numerator = 0
               let denominator = 0
               for (const sample of history) {
-                if (sample[1] < 0.004) continue
                 numerator += sample[1] * sample[0]
                 denominator += sample[1] * sample[1]
               }
-              runtime.bargeEchoGain = denominator > 0 ? Math.min(3, numerator / denominator) : 0
+              if (denominator > 0) {
+                const gain = Math.min(3, numerator / denominator)
+                runtime.bargeEchoGain = runtime.bargeEchoGain === undefined
+                  ? gain
+                  : runtime.bargeEchoGain * 0.7 + gain * 0.3
+              }
             }
             if (runtime.bargeEchoGain !== undefined) runtime.bargeEcho = runtime.bargeEchoGain * output
           }, 80)
@@ -1826,30 +2485,39 @@ window.__ModuleLoader__.load({
           // только на «Валеру», а не на громкость и не на другие слова.
           capture.detachWake = controller.startWakeStreaming(capture, 'barge', (update) => {
             runtime.bargeScores = (runtime.bargeScores ?? 0) + 1
+            const streamLevel = Number(update.level)
+            if (Number.isFinite(streamLevel) && streamLevel >= 0) runtime.bargeLevel = streamLevel
             const score = Number(update.score)
             if (Number.isFinite(score)) runtime.bargeBest = Math.max(runtime.bargeBest ?? 0, score)
             if (!Number.isFinite(score) || score < 0.65) return
-            const context = runtime.audioContext
-            const stamp = context ? context.currentTime : 0
-            const windows = runtime.muteWindows ?? []
-            if (windows.some(window => stamp >= window.start - 0.1 && stamp <= window.end)) {
-              runtime.bargeRejected = (runtime.bargeRejected ?? 0) + 1
-              return
-            }
             if (Date.now() - startedAt < 900) return
-            // Эхо-проверка только когда ей можно верить: если коэффициент эха не
-            // оценён, доверяем модели. Уровень берём из того же потока, что слышит
-            // модель, а не из анализатора: он на этом захвате молчит.
             const threshold = THRESHOLDS[store.get().preferences.sensitivity] ?? THRESHOLDS.normal
             const level = Number(update.level) || capture.amplitude()
-            const gain = runtime.bargeEchoGain
-            if (Number.isFinite(gain) && gain > 0 && level > 0) {
-              const residual = level - gain * controller.outputLevel() * 1.15
-              if (residual < threshold * 1.2) {
-                runtime.bargeGated = (runtime.bargeGated ?? 0) + 1
+            // Фоновый звук тише речи не должен прерывать чтение: иначе шум
+            // снаружи останавливает ответ и пишется в запись как команда.
+            if (level > 0 && level < threshold * 0.9) {
+              runtime.bargeGated = (runtime.bargeGated ?? 0) + 1
+              return
+            }
+            // Эхо-вычитание больше НЕ решает судьбу прерывания: коэффициент
+            // уходил вверх (2-3), остаток всегда получался отрицательным, и
+            // живое имя отбрасывалось (rej=26). Своё эхо отсекает сама модель:
+            // она обучена на голос пользователя и на синтетических голосах,
+            // включая озвучку, даёт около нуля.
+            runtime.bargeEcho = (runtime.bargeEchoGain ?? 0) * controller.outputLevel()
+            // Одиночный всплеск похожего звука — ещё не имя: пограничные оценки
+            // требуют подтверждения вторым окном (как у обычной активации).
+            const now = Date.now()
+            const strong = score >= 0.9
+            const previous = runtime.bargeConfirmAt ?? 0
+            if (!strong) {
+              const confirmed = previous > 0 && now - previous >= 350 && now - previous <= 2000
+              if (!confirmed) {
+                if (!(previous > 0 && now - previous < 350)) runtime.bargeConfirmAt = now
                 return
               }
             }
+            runtime.bargeConfirmAt = 0
             void controller.bargeConfirmed()
           })
         },
@@ -1872,7 +2540,7 @@ window.__ModuleLoader__.load({
           }
           if (store.get().phase !== 'speaking') return
           controller.stopSpeaking()
-          controller.notice(store.get().strings.wakeHeard)
+          controller.wakeConfirmed()
           const target = controller.lastEnv
           if (!target) return
           // Перед записью освобождаем микрофон от прослушивания имени, иначе
@@ -1892,112 +2560,20 @@ window.__ModuleLoader__.load({
           // Если запись не началась (микрофон занят или env пустой), всё равно
           // возвращаемся к прослушиванию имени, а не остаёмся в тишине.
           setTimeout(() => {
-            if (store.get().phase !== 'idle') return
             if (runtime.capture) return
+            // Чтение уже остановлено этим прерыванием: флаг должен сброситься,
+            // иначе следующий ответ не озвучивается до перезагрузки страницы.
+            runtime.speechCanceled = false
             void controller.ensureWake()
-          }, 500)
+          }, 600)
         },
         async stopBarge() {
           clearInterval(runtime.bargeTimer)
           runtime.bargeTimer = undefined
+          runtime.bargeConfirmAt = 0
           const capture = runtime.bargeCapture
           runtime.bargeCapture = undefined
           if (capture) await capture.dispose()
-        },
-        /**
-         * Переспросить имя в тишине, когда в записи оказался мой же голос из
-         * колонок. Чтение в этот момент стоит на паузе, поэтому окно чистое.
-         */
-        async askForName() {
-          if (store.get().phase !== 'speaking') return false
-          playReadyChime()
-          await delay(650)
-          const capture = new Capture()
-          try {
-            await capture.start()
-          } catch { return false }
-          try {
-            const startedAt = Date.now()
-            let heard = false
-            let lastVoice = startedAt
-            const threshold = (THRESHOLDS[store.get().preferences.sensitivity] ?? THRESHOLDS.normal) * 0.8
-            await new Promise((resolve) => {
-              const timer = setInterval(() => {
-                if (store.get().phase !== 'speaking') { clearInterval(timer); resolve(); return }
-                const now = Date.now()
-                capture.resume()
-                const level = capture.amplitude()
-                if (level >= threshold) {
-                  heard = true
-                  lastVoice = now
-                }
-                if (heard && now - lastVoice >= 600) { clearInterval(timer); resolve(); return }
-                if (!heard && now - startedAt > 1300) { clearInterval(timer); resolve(); return }
-                if (now - startedAt > 3200) { clearInterval(timer); resolve() }
-              }, 80)
-            })
-            const result = await capture.stop().catch(() => undefined)
-            if (!result || result.seconds < 0.2) return false
-            const score = await controller.scoreWave(result.wave)
-            runtime.bargeRetryScore = score
-            return typeof score === 'number' && score >= 0.85
-          } finally {
-            await capture.dispose().catch(() => undefined)
-          }
-        },
-        /** Разобрать фразу, сказанную поверх ответа. */
-        async finishBarge(capture, segment) {
-          clearInterval(runtime.bargeTimer)
-          if (runtime.bargeCapture !== capture) return
-          runtime.bargeCapture = undefined
-          runtime.bargeBusy = true
-          try {
-            const result = await capture.stop().catch(() => undefined)
-            if (!result || result.seconds < 0.25) { controller.resumeSpeaking(); return }
-            const wave = segment ? trimWave(result.wave, segment.startMs, segment.endMs) : result.wave
-            // Сначала KWS-модель: короткое имя поверх чтения она слышит надёжнее
-            // распознавателя, который в шуме колонок отдаёт обрывки ответа.
-            const score = await controller.scoreWave(wave)
-            runtime.bargeScore = score
-            const text = await controller.transcribeWake(wave)
-            runtime.bargeText = String(text ?? '').slice(0, 40)
-            const match = matchWakePhrase(text, store.get().preferences.wakeWords)
-            const heardName = match.hit || (typeof score === 'number' && score >= 0.9)
-            if (!heardName) {
-              // Скорее всего, в записи был мой же голос из колонок. Чтение уже
-              // стоит на паузе, поэтому зовём повторить имя в тишине: сигнал
-              // «готов слушать» и чистое окно 2 секунды.
-              const confirmed = await controller.askForName()
-              if (!confirmed) {
-                controller.resumeSpeaking()
-                return
-              }
-              runtime.bargeAnswers = (runtime.bargeAnswers ?? 0) + 1
-            }
-            const rest = match.hit ? stripWakeFillers(match.rest) : ''
-            runtime.bargeHits = (runtime.bargeHits ?? 0) + 1
-            // «Валера, стоп» — гасим озвучку и ничего не записываем.
-            if (isStopPhrase(rest)) {
-              controller.stopSpeaking()
-              controller.notice(store.get().strings.stopped)
-              return
-            }
-            controller.notice(store.get().strings.wakeHeard)
-            controller.stopSpeaking()
-            const target = controller.lastEnv
-            if (rest !== '') {
-              controller.submit(target, rest, runtime.generation)
-              return
-            }
-            runtime.wakeFollowUp = true
-            runtime.wakeFollowAttempts = 0
-            await controller.startRecording(target)
-          } finally {
-            runtime.bargeBusy = false
-            if (store.get().phase === 'speaking' && runtime.audio && runtime.bargeTriggers < 6) {
-              setTimeout(() => { void controller.startBarge() }, 400)
-            }
-          }
         },
         async startRecording(env, options) {
           options = options ?? {}
@@ -2009,6 +2585,11 @@ window.__ModuleLoader__.load({
           if (runtime.starting) return
           if (runtime.capture) await controller.cancelListening()
           if (runtime.wakeCapture) await controller.stopWake()
+          // Новая запись начинается с чистого листа: префикс от предыдущей
+          // команды (короткой или пустой) не должен подклеиться к её началу,
+          // иначе блок «вырезать всё до имени» съест первые слова.
+          runtime.prefixPcm = undefined
+          runtime.prefixUsed = false
           const generation = ++runtime.generation
           runtime.captureSession = env.sessionId
           runtime.envs.set(env.sessionId, env)
@@ -2060,7 +2641,7 @@ window.__ModuleLoader__.load({
         async warm(env) {
           const preferences = store.get().preferences
           try {
-            await fetch(`${BASE}/warm`, {
+            await apiFetch(`${BASE}/warm`, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({
@@ -2085,6 +2666,12 @@ window.__ModuleLoader__.load({
           let lastVoice = Date.now()
           const startedAt = Date.now()
           let lastPublish = 0
+          // Сколько звука в этой записи уже признано речью: по этому признаку
+          // wakeActivate решает, можно ли снимать запись при вердикте 'miss'.
+          let voicedMs = 0
+          let lastTickAt = Date.now()
+          runtime.recVoicedMs = 0
+          runtime.recStartedAt = startedAt
           clearInterval(runtime.vadTimer)
           // Пока идёт запись, тот же потоковый VAD решает, где конец фразы:
           // порог по громкости больше не нужен.
@@ -2114,11 +2701,17 @@ window.__ModuleLoader__.load({
             const host = runtime.recHost
             const hostFresh = host && now - host.at < 900
             const continueThreshold = threshold * 0.6
-            if ((hostFresh && host.speech) || level >= continueThreshold) {
+            const voiced = (hostFresh && host.speech) || level >= continueThreshold
+            if (voiced) {
               if (!heardSpeech) speechStarted = now
               heardSpeech = true
               lastVoice = now
             }
+            // Копим только речевые такты, а не всё время записи.
+            const tickSpan = Math.max(0, Math.min(400, now - lastTickAt))
+            lastTickAt = now
+            if (voiced) voicedMs += tickSpan
+            runtime.recVoicedMs = voicedMs
             // Пауза засчитывается только если И хост, И локальный уровень
             // согласны, что речь кончилась: иначе тихий микрофон обрывал
             // фразу на середине, когда серверный VAD объявлял тишину.
@@ -2171,7 +2764,19 @@ window.__ModuleLoader__.load({
             }
           }, 90)
         },
+        /**
+         * Завершение записи. Тонкая обёртка нужна ради единого сброса: любой
+         * выход — удачный, пустой, короткий или отменённый — гасит состояние
+         * записи, иначе префикс от одной команды подклеивается к следующей.
+         */
         async finish(sessionId, generation, segment) {
+          try {
+            await controller.finishCapture(sessionId, generation, segment)
+          } finally {
+            controller.resetRecordingState(generation)
+          }
+        },
+        async finishCapture(sessionId, generation, segment) {
           if (generation !== runtime.generation) return
           const capture = runtime.capture
           if (!capture || runtime.captureSession !== sessionId) return
@@ -2195,18 +2800,39 @@ window.__ModuleLoader__.load({
             await controller.afterFailure(sessionId)
             return
           }
+          // Непроверенная активация: модель сработала, имя распознаванием не
+          // подтвердилось, но человек говорил. Короткий хвост — шум, тихо
+          // отбрасываем; длинная запись — обычная команда, отправляем: лучше
+          // лишняя команда, чем потерянная.
+          if (runtime.wakeUnverified === true) {
+            if (result.seconds < WAKE_UNVERIFIED_MIN_SECONDS) {
+              runtime.wakeFollowUp = false
+              runtime.wakeFollowAttempts = 0
+              runtime.wakeNextAt = Date.now() + 400
+              store.set({ phase: 'idle', level: 0 })
+              return
+            }
+            runtime.unvSends += 1
+          }
           try {
             const abort = new AbortController()
             runtime.transcribeAbort = abort
             let wave = segment ? trimWave(result.wave, segment.startMs, segment.endMs) : result.wave
             // Дописываем звук, сказанный после имени до переключения на запись:
-            // иначе первое слово команды теряется.
+            // иначе первое слово команды теряется. Обнулять префикс здесь не
+            // нужно — его гасит общий сброс в finally обёртки finish.
             if (runtime.prefixPcm && runtime.prefixPcm.length > 0) {
-              wave = prependPcm(wave, runtime.prefixPcm)
-              runtime.prefixUsed = true
-              runtime.prefixPcm = undefined
+              if (runtime.wakeUnverified === true) {
+                // Имени в проверочном окне не нашлось: в срез префикса могли
+                // попасть слова, сказанные до имени. Такой префикс к записи не
+                // приклеиваем (preDrop в диагностике), сама запись уходит.
+                runtime.preDrops += 1
+              } else {
+                wave = prependPcm(wave, runtime.prefixPcm)
+                runtime.prefixUsed = true
+              }
             }
-            const response = await fetch(`${BASE}/transcribe`, {
+            const response = await apiFetch(`${BASE}/transcribe`, {
               method: 'POST',
               headers: { 'content-type': 'audio/wav', 'x-voice-language': store.get().preferences.language },
               body: wave,
@@ -2214,8 +2840,16 @@ window.__ModuleLoader__.load({
             })
             runtime.transcribeAbort = undefined
             if (generation !== runtime.generation) return
+            // Хост ограничивает размер тела записи: объясняем, что делать,
+            // вместо технической строки из ответа.
+            if (response.status === 413) {
+              controller.notice(store.get().strings.tooLong)
+              await controller.afterFailure(sessionId)
+              return
+            }
             const payload = await response.json().catch(() => ({}))
-            if (!response.ok) throw new Error(payload.error || String(response.status))
+            // Текст ошибки хоста в интерфейс не отдаём: только код состояния.
+            if (!response.ok) throw new Error(String(response.status))
             let text = String(payload.text ?? '').trim()
             // Распознаватели помечают шум как «(звук …)», «(музыка)», «(шум)».
             // Такую пометку не отправляем в чат: это не команда.
@@ -2265,7 +2899,7 @@ window.__ModuleLoader__.load({
                 text = stripWakeFillers(wake.rest)
                 if (text === '') {
                   // Во время доклада сказали только имя — это повторная активация.
-                  controller.notice(store.get().strings.wakeHeard)
+                  controller.wakeConfirmed('')
                   runtime.followUpListen = true
                   const again = runtime.envs.get(sessionId) ?? controller.lastEnv
                   if (again) { await controller.startRecording(again); return }
@@ -2278,7 +2912,7 @@ window.__ModuleLoader__.load({
             controller.submit(env ?? controller.lastEnv, text, generation)
           } catch (error) {
             if (generation !== runtime.generation || looksCanceled(error)) return
-            controller.fail(`${store.get().strings.engineError}: ${error instanceof Error ? error.message : String(error)}`)
+            controller.fail(errorText(error, store.get().strings))
             await controller.afterFailure(sessionId)
           }
         },
@@ -2304,7 +2938,7 @@ window.__ModuleLoader__.load({
           const after = runtime.assistantSeq ?? 0
           store.set({ phase: 'thinking', transcript: text })
           try {
-            const response = await fetch(`${BASE}/converse`, {
+            const response = await apiFetch(`${BASE}/converse`, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ text }),
@@ -2321,20 +2955,40 @@ window.__ModuleLoader__.load({
               return false
             }
             runtime.assistantSessionId = sessionId
+            // Ранняя озвучка: готовые фразы звучат, пока модель ещё пишет.
+            const early = await controller.beginEarlySpeech(generation, sessionId)
             let reply = null
             for (let attempt = 0; attempt < 600 && !reply; attempt += 1) {
-              if (generation !== runtime.generation) return true
-              reply = await controller.fetchReply(sessionId, after)
-              if (!reply) await delay(300)
+              if (generation !== runtime.generation) { early?.stop(); return true }
+              reply = await controller.fetchReply(sessionId, after, early)
+              // Поток закрылся, а финала нет: ждать больше нечего. Иначе ход
+              // висел бы до конца счёта — сотни холостых опросов.
+              if (!reply && early?.done === true) break
+              if (!reply) await delay(SPEECH_STREAM_POLL_MS)
             }
-            if (!reply) {
+            if (!reply && !(early && early.done === true)) {
+              early?.stop()
               store.set({ phase: 'idle' })
               controller.notice(strings.submitError)
               return true
             }
-            runtime.assistantSeq = reply.seq
+            if (reply) runtime.assistantSeq = reply.seq
             const preferences = store.get().preferences
-            if (preferences.output === 'voice') {
+            if (early && early.done === true) {
+              // Остаток ответа уже прозвучал из потока: дочитываем финальный
+              // текст (если он пришёл) и дожидаемся очереди.
+              store.set({ phase: 'speaking' })
+              try {
+                await early.finish(reply ? reply.text : '')
+              } catch { /* ответ остался в тексте */ }
+            } else if (early) {
+              // Остаток финала досказывает тот же проигрыватель: уже сказанные
+              // фразы повторно не читаются.
+              store.set({ phase: 'speaking' })
+              try {
+                await early.finish(reply.text)
+              } catch { /* ответ остался в тексте */ }
+            } else if (preferences.output === 'voice') {
               store.set({ phase: 'speaking' })
               try {
                 await controller.speak(reply.text, generation)
@@ -2361,6 +3015,13 @@ window.__ModuleLoader__.load({
         },
         async submit(env, text, generation) {
           if (generation !== runtime.generation) return
+          // Ответ на подтверждение имеет приоритет над чатом: пока действие
+          // ждёт, «да»/«нет» — это решение, а не сообщение. Незнакомая фраза
+          // («открой блокнот») проверку не проходит и уходит в чат как раньше.
+          if (liveApprovals(store.get()).length > 0 && looksLikeDecision(text)) {
+            await controller.answerByVoice(text)
+            return
+          }
           // Отдельная сессия «Ассистент»: голос не пишется в текущий чат.
           if (store.get().preferences.assistantSession === true) {
             const handled = await controller.askAssistant(env, text, generation)
@@ -2416,14 +3077,101 @@ window.__ModuleLoader__.load({
             void controller.afterFailure(pending.sessionId)
           }, TURN_WATCHDOG_MS)
         },
-        async fetchReply(sessionId, after) {
+        /**
+         * Один опрос ответа. С ранней озвучкой (`early`) сначала спрашиваем
+         * растущий текст: пока поток открыт, финального текста ещё нет, а
+         * готовые фразы уже прочитаны. Как только поток закрылся (или слишком
+         * долго молчит), читаем авторитетный финал по обычному контракту.
+         * @param {string} sessionId
+         * @param {number} after
+         * @param {{ attemptId: string, after: number, emptyPolls: number, done: boolean, feed: Function }|undefined} [early]
+         */
+        async fetchReply(sessionId, after, early) {
           try {
-            const response = await fetch(`${BASE}/reply?session=${encodeURIComponent(sessionId)}&after=${after}`, { signal: AbortSignal.timeout(8000) })
-            if (response.status === 204) return null
+            if (early && early.done !== true && !(await controller.pollStream(sessionId, early))) return null
+            const response = await apiFetch(`${BASE}/reply?session=${encodeURIComponent(sessionId)}&after=${after}`, { signal: AbortSignal.timeout(8000) })
+            if (response.status === 204) {
+              // Финал ещё не пришёл: поток продолжаем опрашивать с чистым
+              // счётчиком, иначе каждый следующий опрос снова дёргал бы
+              // финальный маршрут.
+              if (early && early.done !== true) early.emptyPolls = 0
+              return null
+            }
             if (!response.ok) return null
             const value = await response.json()
+            if (typeof value.text === 'string') runtime.lastReplyAt = Date.now()
             return typeof value.text === 'string' ? value : null
           } catch { return null }
+        },
+        /**
+         * Один опрос растущего текста (`/reply?stream=1`). Возвращает true, когда
+         * дальше идёт авторитетный финал: поток закрылся или слишком долго
+         * молчит.
+         * @param {string} sessionId
+         * @param {{ sessionId: string, attemptId: string, skipAttempt: string, after: number, emptyPolls: number, done: boolean, feed: Function }} early
+         * @returns {Promise<boolean>}
+         */
+        async pollStream(sessionId, early) {
+          try {
+            const response = await apiFetch(`${BASE}/reply?stream=1&session=${encodeURIComponent(sessionId)}&after=${early.after}`, { signal: AbortSignal.timeout(8000) })
+            if (response.status === 204) return controller.countEmptyPoll(early)
+            if (!response.ok) return false
+            const value = await response.json()
+            const attemptId = typeof value.attemptId === 'string' ? value.attemptId : ''
+            // Запись прошлого хода: хост держит её ещё пять минут, но ответ
+            // уже прозвучал, и второй раз читать его нельзя.
+            if (attemptId !== '' && attemptId === early.skipAttempt) return controller.countEmptyPoll(early)
+            early.emptyPolls = 0
+            // Смена попытки (модель переписала ответ): курсор относится к
+            // прежнему тексту, поэтому его сбрасываем. Уже сказанное в этом
+            // ходе не забываем: `feed` продолжит с произнесённого префикса, а
+            // при расхождении — с ближайшей границы предложения.
+            if (attemptId !== '' && attemptId !== early.attemptId) {
+              early.attemptId = attemptId
+              early.after = 0
+            }
+            if (typeof value.seq === 'number') early.after = value.seq
+            if (typeof value.partial === 'string') early.feed(value.partial, value.done === true || value.final === true)
+            if (value.done === true || value.final === true) early.done = true
+            runtime.streamCursor = { sessionId, attemptId: early.attemptId, after: early.after, settled: early.done === true }
+            return early.done
+          } catch { return false }
+        },
+        /**
+         * Считать пустой ответ потока: после `EMPTY_STREAM_POLLS` подряд пора
+         * спросить авторитетный финал, иначе ответ потеряется вовсе.
+         * @param {{ emptyPolls: number }} early
+         * @returns {boolean}
+         */
+        countEmptyPoll(early) {
+          early.emptyPolls = (early.emptyPolls ?? 0) + 1
+          return early.emptyPolls >= EMPTY_STREAM_POLLS
+        },
+        /**
+         * Закрыть курсор потока: ход закончен, запись этого ответа больше не
+         * читаем — даже если хост отдаёт её ещё пять минут.
+         * @param {{ sessionId: string, attemptId: string, after: number }} early
+         */
+        settleStreamCursor(early) {
+          runtime.streamCursor = {
+            sessionId: early.sessionId,
+            attemptId: early.attemptId,
+            after: early.after,
+            settled: true,
+          }
+        },
+        /**
+         * Что уйдёт в синтез из растущего текста: граница последней законченной
+         * фразы и следующая порция. Побочных эффектов нет — проигрыватель не
+         * открывается, поэтому по этому видно и нарезку фраз, и дочитывание
+         * переписанного ответа.
+         * @param {string} text - накопленный частичный (или финальный) текст
+         * @param {{ said?: string, final?: boolean }} [options]
+         * @returns {{ cut: number, chunk: string }}
+         */
+        speechPreview(text, options = {}) {
+          const step = earlySpeechStep(text, options.said ?? '', { final: options.final === true })
+          return { cut: sentenceCut(text), chunk: step.chunk }
         },
         async finishTurn(env) {
           const pending = runtime.pending
@@ -2434,22 +3182,47 @@ window.__ModuleLoader__.load({
           runtime.pending = undefined
           clearTimeout(runtime.turnTimer)
           clearTimeout(runtime.watchdogTimer)
+          // Ранняя озвучка: готовые фразы звучат, пока модель ещё пишет.
+          const early = await controller.beginEarlySpeech(generation, pending.sessionId)
           let reply = null
           for (let attempt = 0; attempt < 3 && !reply; attempt++) {
-            if (generation !== runtime.generation) return
-            reply = await controller.fetchReply(pending.sessionId, pending.after)
+            if (generation !== runtime.generation) { early?.stop(); return }
+            reply = await controller.fetchReply(pending.sessionId, pending.after, early)
             if (!reply) await delay(400 + attempt * 400)
           }
-          if (generation !== runtime.generation) return
+          if (generation !== runtime.generation) { early?.stop(); return }
           if (reply) runtime.lastSpoken.set(pending.sessionId, reply.seq)
           const stale = reply && typeof reply.time === 'number' && reply.time < pending.startedAt - 3000
           const preferences = store.get().preferences
-          if (reply && !stale && preferences.output === 'voice') {
+          if (early && early.done === true) {
+            // Финал пришёл тем же маршрутом, что и дельты (или поток закрылся
+            // без него): досказываем остаток и ждём очередь, даже если
+            // авторитетный /reply уже пуст.
             store.set({ phase: 'speaking' })
             try {
-              await controller.speak(reply.text, generation)
+              await early.finish(reply && !stale ? reply.text : '')
             } catch (error) {
               if (!looksCanceled(error) && error instanceof Error) controller.notice(error.message)
+            }
+          } else if (early && reply && !stale) {
+            // Остаток финала досказывает тот же проигрыватель: уже сказанные
+            // фразы повторно не читаются.
+            store.set({ phase: 'speaking' })
+            try {
+              await early.finish(reply.text)
+            } catch (error) {
+              if (!looksCanceled(error) && error instanceof Error) controller.notice(error.message)
+            }
+          } else {
+            // Раннее начало не понадобилось: закрываем пустую очередь фраз.
+            early?.stop()
+            if (reply && !stale && preferences.output === 'voice') {
+              store.set({ phase: 'speaking' })
+              try {
+                await controller.speak(reply.text, generation)
+              } catch (error) {
+                if (!looksCanceled(error) && error instanceof Error) controller.notice(error.message)
+              }
             }
           }
           if (generation !== runtime.generation) return
@@ -2530,6 +3303,17 @@ window.__ModuleLoader__.load({
             runtime.playGain.connect(runtime.playAnalyser)
             runtime.playAnalyser.connect(runtime.audioContext.destination)
             runtime.playSamples = new Float32Array(2048)
+            // Смена устройства вывода: старый контекст остаётся «running», но звук
+            // уходит в никуда — снаружи это выглядит как «перестал говорить».
+            if (!runtime.deviceWatch && navigator.mediaDevices?.addEventListener) {
+              runtime.deviceWatch = true
+              navigator.mediaDevices.addEventListener('devicechange', () => {
+                try { runtime.audioContext?.close() } catch { /* уже закрыт */ }
+                runtime.audioContext = undefined
+                runtime.playNodes = []
+                runtime.playCursor = 0
+              })
+            }
           }
           return runtime.audioContext
         },
@@ -2554,27 +3338,14 @@ window.__ModuleLoader__.load({
         async speak(text, generation) {
           runtime.speakCalls = (runtime.speakCalls ?? 0) + 1
           runtime.speechCanceled = false
-          // Бюджет пауз и профиль эха — свои на каждый ответ: раньше счётчик
-          // копился между ответами, и прерывание «замолкало» после нескольких раз.
-          runtime.bargeTriggers = 0
+          // Профиль эха — свой на каждый ответ.
           runtime.bargeEcho = 0
           runtime.bargeHistory = []
           runtime.bargePeak = 0
+          runtime.bargeConfirmAt = 0
           const preferences = store.get().preferences
           const cleaned = cleanForSpeech(text)
           if (cleaned === '') return
-          // Если в самом ответе встречается кодовое слово, прерывание по имени на
-          // этот фрагмент выключаем: иначе я перебиваю себя, читая «Валера» вслух.
-          // Кодовые слова хранятся строкой через запятую, а не массивом.
-          const wakeList = String(preferences.wakeWords ?? '')
-            .split(',')
-            .map(word => word.trim())
-            .filter(Boolean)
-          const wakeSample = wakeList.find(word => word.length >= 4) ?? ''
-          // Окна «где звучит само имя» пока отключены: при живом разговоре они
-          // глушили прерывание во всём ответе. Включить — вернуть toLowerCase().
-          const wakeSampleLower = ''
-          runtime.muteWindows = []
           // Один и тот же ответ не озвучиваем дважды: событие конца хода и
           // «чужой» ход могут прийти почти одновременно.
           const fingerprint = `${cleaned.length}:${cleaned.slice(0, 120)}`
@@ -2611,6 +3382,44 @@ window.__ModuleLoader__.load({
             }
             return
           }
+          // Очередь фраз и предзагрузка живут в `playQueue`: тот же проигрыватель
+          // принимает и фразы ранней озвучки по мере их поступления.
+          const player = controller.playQueue(generation, preferences, abort)
+          player.push(blocks)
+          player.finish()
+          await player.done
+        },
+        /**
+         * Проигрыватель фраз в одном AudioContext: следующая начинается ровно
+         * там, где закончилась предыдущая, поэтому между фразами нет провалов.
+         * Очередь может расти на ходу (`push`): так ранняя озвучка отдаёт фразы
+         * по мере того, как модель их пишет, не дожидаясь конца ответа.
+         * Предзагрузка строго по индексам: очередь «сдвигом» дублировала блоки —
+         * часть фраз играла дважды, часть терялась.
+         * @param {number} generation
+         * @param {object} preferences
+         * @param {AbortController} abort
+         * @returns {{ push: (list: string[]) => void, finish: () => void, done: Promise<void> }}
+         */
+        playQueue(generation, preferences, abort) {
+          const context = controller.ensurePlayback()
+          const request = (block) => controller.requestTts(block, preferences, abort)
+          const blocks = []
+          const cache = new Map()
+          let closed = false
+          let release
+          const done = new Promise((resolve) => { release = resolve })
+          const cancelled = () => runtime.speechCanceled || generation !== runtime.generation
+          // Ждём следующую фразу стрима. Сторож: очередь, которую так и не
+          // закрыли, не должна держать ход вечно.
+          const waitForNext = async (position) => {
+            const deadline = Date.now() + SPEECH_QUEUE_IDLE_MS
+            while (!closed && blocks.length <= position) {
+              if (cancelled()) return
+              if (Date.now() > deadline) { closed = true; return }
+              await delay(60)
+            }
+          }
           controller.stopPlaybackNodes()
           const marker = { paused: false }
           runtime.audio = marker
@@ -2618,114 +3427,219 @@ window.__ModuleLoader__.load({
           // Слушаем кодовое слово во время чтения: с переходом на AudioContext
           // этот вызов потерялся, и прервать ответ голосом было нельзя.
           void controller.startBarge()
-          try {
-            // Планируем буферы подряд: следующий начинается ровно там, где
-            // закончился предыдущий, поэтому между фразами нет провалов.
-            // Предзагрузка строго по индексам: очередь «сдвигом» дублировала
-            // блоки — часть фраз играла дважды, часть терялась.
-            let cursor = context.currentTime + 0.08
-            runtime.playCursor = cursor
-            const cache = new Map()
-            const prefetch = (position) => {
-              if (position >= blocks.length || cache.has(position)) return
-              cache.set(position, request(blocks[position]))
-            }
-            prefetch(0)
-            prefetch(1)
-            prefetch(2)
-            const skipped = []
-            for (let index = 0; index < blocks.length; index += 1) {
-              if (runtime.speechCanceled || generation !== runtime.generation) return
-              let blob
-              try {
-                blob = await cache.get(index)
-              } catch {
-                // Повторяем один раз: сетевой сбой не должен съедать конец ответа.
-                try { blob = await request(blocks[index]) } catch { blob = null }
-              }
-              cache.delete(index)
-              prefetch(index + 3)
-              if (runtime.speechCanceled || generation !== runtime.generation) return
-              if (!blob) { skipped.push(index); continue }
-              let buffer
-              try {
-                buffer = await context.decodeAudioData(await blob.arrayBuffer())
-              } catch {
-                // Один битый блок не должен глушить весь ответ.
-                skipped.push(index)
-                continue
-              }
-              if (runtime.speechCanceled || generation !== runtime.generation) return
-              const startAt = Math.max(cursor, context.currentTime + 0.02)
-              const source = context.createBufferSource()
-              source.buffer = buffer
-              source.connect(runtime.playGain ?? context.destination)
-              source.start(startAt)
-              // Если в этой фразе звучит само кодовое слово, прерывание
-              // в её окне игнорируем: иначе я перебиваю себя.
-              if (wakeSampleLower !== '' && String(blocks[index] ?? "").toLowerCase().includes(wakeSampleLower)) {
-                const windows = runtime.muteWindows ?? (runtime.muteWindows = [])
-                windows.push({ start: startAt, end: startAt + buffer.duration + 0.2 })
-              }
-              cursor = startAt + buffer.duration
+          const prefetch = (position) => {
+            if (position >= blocks.length || cache.has(position)) return
+            cache.set(position, request(blocks[position]))
+          }
+          void (async () => {
+            try {
+              // Планируем буферы подряд: следующий начинается ровно там, где
+              // закончился предыдущий, поэтому между фразами нет провалов.
+              let cursor = context.currentTime + 0.08
               runtime.playCursor = cursor
-              runtime.playNodes.push(source)
-              store.set({ speakIndex: index + 1 })
-            }
-            // Пропущенные фразы пробуем ещё раз и ставим в хвост: лучше
-            // прочитать их с запозданием, чем потерять конец ответа.
-            for (const index of skipped) {
-              if (runtime.speechCanceled || generation !== runtime.generation) return
-              let buffer
-              try {
-                const retry = await request(blocks[index])
-                buffer = await context.decodeAudioData(await retry.arrayBuffer())
-              } catch {
-                store.set({ speakSkipped: (store.get().speakSkipped ?? 0) + 1 })
-                continue
+              prefetch(0)
+              prefetch(1)
+              prefetch(2)
+              const skipped = []
+              for (let index = 0; ; index += 1) {
+                if (cancelled()) return
+                if (index >= blocks.length) {
+                  // Очередь ещё открыта: ждём следующую фразу ранней озвучки.
+                  if (closed) break
+                  await waitForNext(index)
+                  if (cancelled()) return
+                  if (index >= blocks.length) {
+                    if (closed) break
+                    continue
+                  }
+                }
+                let blob
+                try {
+                  blob = await cache.get(index)
+                } catch {
+                  // Повторяем один раз: сетевой сбой не должен съедать конец ответа.
+                  try { blob = await request(blocks[index]) } catch { blob = null }
+                }
+                cache.delete(index)
+                prefetch(index + 3)
+                if (cancelled()) return
+                if (!blob) { skipped.push(index); continue }
+                let buffer
+                try {
+                  buffer = await context.decodeAudioData(await blob.arrayBuffer())
+                } catch {
+                  // Один битый блок не должен глушить весь ответ.
+                  skipped.push(index)
+                  continue
+                }
+                if (cancelled()) return
+                const startAt = Math.max(cursor, context.currentTime + 0.02)
+                const source = context.createBufferSource()
+                source.buffer = buffer
+                source.connect(runtime.playGain ?? context.destination)
+                source.start(startAt)
+                cursor = startAt + buffer.duration
+                runtime.playCursor = cursor
+                runtime.playNodes.push(source)
+                store.set({ speakIndex: index + 1 })
               }
-              const startAt = Math.max(cursor, context.currentTime + 0.02)
-              const source = context.createBufferSource()
-              source.buffer = buffer
-              source.connect(runtime.playGain ?? context.destination)
-              source.start(startAt)
-              // Если в этой фразе звучит само кодовое слово, прерывание
-              // в её окне игнорируем: иначе я перебиваю себя.
-              if (wakeSampleLower !== '' && String(blocks[index] ?? "").toLowerCase().includes(wakeSampleLower)) {
-                const windows = runtime.muteWindows ?? (runtime.muteWindows = [])
-                windows.push({ start: startAt, end: startAt + buffer.duration + 0.2 })
+              // Пропущенные фразы пробуем ещё раз и ставим в хвост: лучше
+              // прочитать их с запозданием, чем потерять конец ответа.
+              for (const index of skipped) {
+                if (cancelled()) return
+                let buffer
+                try {
+                  const retry = await request(blocks[index])
+                  buffer = await context.decodeAudioData(await retry.arrayBuffer())
+                } catch {
+                  store.set({ speakSkipped: (store.get().speakSkipped ?? 0) + 1 })
+                  continue
+                }
+                const startAt = Math.max(cursor, context.currentTime + 0.02)
+                const source = context.createBufferSource()
+                source.buffer = buffer
+                source.connect(runtime.playGain ?? context.destination)
+                source.start(startAt)
+                cursor = startAt + buffer.duration
+                runtime.playCursor = cursor
+                runtime.playNodes.push(source)
               }
-              cursor = startAt + buffer.duration
-              runtime.playCursor = cursor
-              runtime.playNodes.push(source)
-            }
-            // Ждём, пока доиграет последний буфер. На паузе currentTime стоит —
-            // это штатно, поэтому сторож срабатывает только на 20 секунд.
-            let lastTime = -1
-            let stillSince = 0
-            while (!runtime.speechCanceled && generation === runtime.generation) {
-              const now = context.currentTime
-              if (now >= runtime.playCursor - 0.03) break
-              if (now === lastTime) {
-                if (stillSince === 0) stillSince = Date.now()
-                if (Date.now() - stillSince > 20000) break
-              } else {
-                stillSince = 0
-                lastTime = now
+              // Ждём, пока доиграет последний буфер. На паузе currentTime стоит —
+              // это штатно, поэтому сторож срабатывает только на 20 секунд.
+              let lastTime = -1
+              let stillSince = 0
+              while (!runtime.speechCanceled && generation === runtime.generation) {
+                const now = context.currentTime
+                if (now >= runtime.playCursor - 0.03) break
+                if (now === lastTime) {
+                  if (stillSince === 0) stillSince = Date.now()
+                  if (Date.now() - stillSince > 20000) break
+                } else {
+                  stillSince = 0
+                  lastTime = now
+                }
+                await delay(80)
               }
-              await delay(80)
+              if (!runtime.speechCanceled && generation !== runtime.generation) return
+            } finally {
+              if (runtime.ttsAbort === abort) runtime.ttsAbort = undefined
+              if (runtime.audio === marker) runtime.audio = undefined
+              runtime.audioCancel = undefined
+              controller.stopPlaybackNodes()
+              if (!runtime.speechCanceled) void controller.stopBarge()
+              release()
             }
-            if (!runtime.speechCanceled && generation !== runtime.generation) return
-          } finally {
-            if (runtime.ttsAbort === abort) runtime.ttsAbort = undefined
-            if (runtime.audio === marker) runtime.audio = undefined
-            runtime.audioCancel = undefined
-            controller.stopPlaybackNodes()
-            if (!runtime.speechCanceled) void controller.stopBarge()
+          })()
+          return {
+            push(list) {
+              if (closed || cancelled()) return
+              const from = blocks.length
+              for (const block of list) blocks.push(block)
+              // Новые фразы сразу уходят в предзагрузку: цикл проигрывания берёт
+              // их из кэша и не ждёт синтеза на своём такте.
+              for (let position = from; position < blocks.length; position += 1) prefetch(position)
+              // Видно в статусе: сколько фраз ответа уже известно проигрывателю.
+              store.set({ speakTotal: blocks.length })
+            },
+            finish() { closed = true },
+            done,
           }
         },
+        /**
+         * Ранняя озвучка: проигрыватель открывается до финала, а фразы приходят
+         * порциями из растущего текста (`feed`). Возвращает undefined, когда
+         * раннее начало выключено или невозможно — тогда ответ читается целиком
+         * после финала (см. `speak`).
+         *
+         * `after` — курсор опроса `/reply?stream=1`, `done` — поток закрылся.
+         * @param {number} generation
+         * @param {string} sessionId
+         * @returns {Promise<{ sessionId: string, attemptId: string, after: number, done: boolean, feed: Function, finish: Function, stop: Function }|undefined>}
+         */
+        async beginEarlySpeech(generation, sessionId) {
+          const preferences = store.get().preferences
+          // Выключенная настройка — прежнее поведение: ждём финал целиком.
+          if (preferences.speechStream === false || preferences.output !== 'voice') return undefined
+          let context
+          try { context = controller.ensurePlayback() } catch { return undefined }
+          if (context.state === 'suspended') {
+            try { await context.resume() } catch { /* нужен жест пользователя */ }
+          }
+          // Без жеста пользователя автовоспроизведение запрещено: раннее начало
+          // всё равно не зазвучит, поэтому ждём финал и читаем его целиком.
+          if (context.state !== 'running') return undefined
+          runtime.speakCalls = (runtime.speakCalls ?? 0) + 1
+          runtime.speechCanceled = false
+          runtime.bargeEcho = 0
+          runtime.bargeHistory = []
+          runtime.bargePeak = 0
+          runtime.bargeConfirmAt = 0
+          runtime.spokenPrefix = ''
+          runtime.earlyDeltas = 0
+          runtime.earlyStartedAt = 0
+          runtime.earlySpeechAt = 0
+          store.set({ speakIndex: 0, speakTotal: 0, speakSkipped: 0 })
+          const abort = new AbortController()
+          runtime.ttsAbort = abort
+          const player = controller.playQueue(generation, preferences, abort)
+          const sessionKey = String(sessionId ?? '')
+          const cursor = runtime.streamCursor
+          // Курсор чужой сессии не подходит: `after` считается по её записям.
+          const resumed = sessionKey !== '' && cursor.sessionId === sessionKey
+          const early = {
+            sessionId: sessionKey,
+            // Смена `attemptId` ниже означает новую попытку в этом же ходе.
+            attemptId: resumed ? cursor.attemptId : '',
+            // Запись, которую озвучили в прошлом ходе: её пропускаем, хотя хост
+            // держит её ещё пять минут.
+            skipAttempt: resumed && cursor.settled === true ? cursor.attemptId : '',
+            after: resumed ? cursor.after : 0,
+            emptyPolls: 0,
+            done: false,
+            /**
+             * Озвучить новую порцию накопленного текста. Готовые фразы уходят в
+             * проигрыватель сразу, обрубок остаётся до следующей порции или до
+             * финала: `spokenPrefix` дополняется ровно отправленным.
+             * @param {string} partial
+             * @param {boolean} final
+             */
+            feed(partial, final) {
+              const text = String(partial ?? '')
+              if (text === '') return
+              if (generation !== runtime.generation || runtime.speechCanceled) return
+              if (runtime.earlyStartedAt === 0) runtime.earlyStartedAt = Date.now()
+              runtime.earlyDeltas += 1
+              const step = earlySpeechStep(text, runtime.spokenPrefix, { final: final === true })
+              runtime.spokenPrefix = step.said
+              if (step.chunk === '') return
+              const blocks = splitSpeechBlocks(cleanForSpeech(step.chunk))
+              if (blocks.length === 0) return
+              if (runtime.earlySpeechAt === 0) {
+                runtime.earlySpeechAt = Date.now()
+                // Первая фраза уже звучит: фаза «говорю» и прерывание голосом
+                // включаются так же, как в обычной озвучке.
+                store.set({ phase: 'speaking' })
+                void controller.startBarge()
+              }
+              player.push(blocks)
+            },
+            /** Финал: досказать остаток и дождаться, пока доиграет очередь. */
+            async finish(text) {
+              early.feed(text, true)
+              controller.settleStreamCursor(early)
+              player.finish()
+              await player.done
+            },
+            /** Ранняя озвучка больше не нужна: очередь закрывается пустой. */
+            stop() {
+              controller.settleStreamCursor(early)
+              player.finish()
+            },
+          }
+          return early
+        },
         requestTts(text, preferences, abort) {
-          return fetch(`${BASE}/tts`, {
+          return apiFetch(`${BASE}/tts`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -2737,7 +3651,13 @@ window.__ModuleLoader__.load({
             }),
             signal: abort.signal,
           }).then((response) => {
-            if (!response.ok) throw new Error('silero tts failed')
+            // 413 — фраза не влезла в лимит тела: подсказка понятнее кода.
+            if (response.status === 413) {
+              const tooLong = store.get().strings.tooLong
+              controller.notice(tooLong)
+              throw new Error(tooLong)
+            }
+            if (!response.ok) throw new Error(String(response.status))
             return response.blob()
           })
         },
@@ -2770,7 +3690,6 @@ window.__ModuleLoader__.load({
             }
             runtime.audio = audio
             runtime.audioCancel = (error) => { cleanup(); reject(error) }
-            runtime.bargeTriggers = 0
             audio.onended = () => { cleanup(); resolve() }
             audio.onerror = () => { cleanup(); reject(new Error('audio playback failed')) }
             audio.play().then(() => { void controller.startBarge() }).catch((error) => { cleanup(); reject(error) })
@@ -2786,9 +3705,6 @@ window.__ModuleLoader__.load({
             runtime.audioCancel?.(new DOMException('canceled', 'AbortError'))
             runtime.audio = undefined
             runtime.audioCancel = undefined
-          }
-          if (typeof speechSynthesis !== 'undefined') {
-            try { speechSynthesis.cancel() } catch { /* not available */ }
           }
         },
         async afterFailure(sessionId) {
@@ -2834,13 +3750,30 @@ window.__ModuleLoader__.load({
           if (generation !== runtime.generation || !store.get().enabled || env.running) return
           void controller.startRecording(env)
         },
-        async cancelListening() {
+        /**
+         * Единый сброс состояния записи: префикс из кольцевого буфера, таймер
+         * VAD, признак хостового VAD, счётчик речевых тактов и вердикт
+         * непроверенной активации. Вызывается на любом выходе из записи —
+         * удачном, пустом, коротком, отменённом и при полной остановке.
+         *
+         * `generation` — поколение снимаемой записи. Если за это время уже
+         * стартовала следующая (afterFailure, повторная активация по имени),
+         * её префикс и таймер трогать нельзя: они чужие.
+         */
+        resetRecordingState(generation) {
+          if (generation !== undefined && generation !== runtime.generation) return
           runtime.prefixPcm = undefined
           runtime.prefixUsed = false
-          runtime.prefixPcm = undefined
-          runtime.prefixUsed = false
-          runtime.generation += 1
+          // Вердикт относится к снятой записи: следующая начинается с чистого листа.
+          runtime.wakeUnverified = false
+          runtime.recVoicedMs = 0
+          runtime.recStartedAt = 0
           clearInterval(runtime.vadTimer)
+          runtime.vadTimer = undefined
+          runtime.recHost = undefined
+        },
+        async cancelListening() {
+          runtime.generation += 1
           runtime.followUpListen = false
           void controller.stopWake()
           try { runtime.transcribeAbort?.abort() } catch { /* already aborted */ }
@@ -2848,12 +3781,12 @@ window.__ModuleLoader__.load({
           const capture = runtime.capture
           runtime.capture = undefined
           runtime.captureSession = ''
+          controller.resetRecordingState()
           store.set({ phase: 'idle', level: 0 })
           if (capture) await capture.dispose()
         },
         async stopAll() {
           runtime.generation += 1
-          clearInterval(runtime.vadTimer)
           clearTimeout(runtime.turnTimer)
           clearTimeout(runtime.watchdogTimer)
           try { runtime.transcribeAbort?.abort() } catch { /* already aborted */ }
@@ -2870,6 +3803,9 @@ window.__ModuleLoader__.load({
           const capture = runtime.capture
           runtime.capture = undefined
           runtime.captureSession = ''
+          // Та же причина, что и в cancelListening: гасим запись целиком,
+          // включая префикс — он не должен пережить остановку.
+          controller.resetRecordingState()
           if (capture) await capture.dispose()
         },
         tap(env) {
@@ -2894,22 +3830,6 @@ window.__ModuleLoader__.load({
           }
           void controller.startRecording(env)
         },
-        holdStart(env) {
-          if (store.get().preferences.mode !== 'hold') return
-          const phase = store.get().phase
-          if (phase === 'listening' || phase === 'starting') return
-          void controller.stopAll().then(() => controller.startRecording(env))
-        },
-        holdEnd(env) {
-          if (store.get().preferences.mode !== 'hold') return
-          if (store.get().phase !== 'listening') return
-          void controller.finish(env.sessionId, runtime.generation)
-        },
-        holdCancel() {
-          const phase = store.get().phase
-          if (phase !== 'listening' && phase !== 'starting') return
-          void controller.cancelListening()
-        },
         stop(env) {
           if (env) controller.lastEnv = env
           void controller.stopAll()
@@ -2932,19 +3852,24 @@ window.__ModuleLoader__.load({
         diagnose() {
           const state = store.get()
           const env = controller.lastEnv
-          return `phase=${state.phase} mic=${state.preferences.micOn === true} wake=${state.wakeListening}`
-            + ` out=${store.get().preferences.output} actx=${runtime.audioContext?.state ?? 'none'} gain=${(runtime.playGain?.gain?.value ?? -1).toFixed(2)} muted=${Boolean(runtime.bargeMuted)} mute=${Boolean(runtime.speechCanceled)}`
-            + ` spkN=${runtime.speakCalls ?? 0}/${String(runtime.speakError ?? '').slice(0, 24)}`
-            + ` rej=${runtime.bargeRejected ?? 0}/${runtime.bargeGated ?? 0} mw=${(runtime.muteWindows ?? []).length} startsat=${runtime.bargeStartAgo ?? 0}`
+          return `phase=${state.phase} mic=${state.preferences.micOn === true} wake=${state.wakeListening} pk=${(runtime.wakePeak ?? 0).toFixed(3)}` + ` brg=${runtime.bargeStarts ?? 0}/${runtime.bargeHits ?? 0}/${(runtime.bargeBest ?? 0).toFixed(2)} bg=${runtime.bargeGated ?? 0}/${runtime.bargeScores ?? 0}` + ` hit=${runtime.wakeHits}/${String(runtime.wakeHitSource ?? '').slice(0, 5)}/${(runtime.wakeHitScore ?? 0).toFixed(2)} asr=${runtime.wakeAsrRejects ?? 0} vt=${String(runtime.wakeVerifyText ?? '').slice(0, 12)}`
+            + ` out=${store.get().preferences.output} actx=${runtime.audioContext?.state ?? 'none'} gain=${(runtime.playGain?.gain?.value ?? -1).toFixed(2)} mute=${Boolean(runtime.speechCanceled)}`
+            + ` spkN=${runtime.speakCalls ?? 0}`
+            // Ранняя озвучка: сколько порций текста пришло до финала и через
+            // сколько миллисекунд после первой из них зазвучала первая фраза.
+            + ` st=${runtime.earlyDeltas ?? 0}/${Math.max(0, (runtime.earlySpeechAt || 0) - (runtime.earlyStartedAt || 0))}`
             + ` run=${env ? env.running === true : 'none'} pend=${Boolean(runtime.pending)}`
+            // Подтверждения: сколько действий ждёт ответа — по этой строке
+            // видно, что опрос очереди живой и плашка не пустая.
+            + ` ap=${Array.isArray(state.pendingApprovals) ? state.pendingApprovals.length : 0}`
             + ` aud=${Boolean(runtime.audio)} tts=${Boolean(runtime.ttsAbort)}`
             + ` cap=${Boolean(runtime.capture)} wcap=${Boolean(runtime.wakeCapture)}`
             + ` busy=${Boolean(runtime.wakeBusy)} next=${Math.max(0, Math.round((runtime.wakeNextAt - Date.now()) / 1000))}`
-            + ` starts=${runtime.wakeStarts} fails=${runtime.wakeFails} resp=${runtime.wakeResponses}`
-            + ` spk=${state.speakIndex ?? 0}/${state.speakTotal ?? 0}` + ` skip=${state.speakSkipped ?? 0}` + ` brg=${runtime.bargeStarts ?? 0}/${runtime.bargePauses ?? 0}/${runtime.bargeHits ?? 0} pk=${(runtime.bargePeak ?? 0).toFixed(3)} echo=${(runtime.bargeEcho ?? 0).toFixed(3)} bsc2=${runtime.bargeScores ?? 0}/${(runtime.bargeBest ?? 0).toFixed(2)} err=${String(runtime.bargeError ?? "").slice(0, 24)} btxt=${String(runtime.bargeText ?? "").slice(0, 24)} bsc=${(typeof runtime.bargeScore === "number" ? runtime.bargeScore : 0).toFixed(2)} ask=${runtime.bargeAnswers ?? 0}/${(typeof runtime.bargeRetryScore === "number" ? runtime.bargeRetryScore : 0).toFixed(2)}` + ` ctx=${runtime.wakeCapture?.context?.state ?? 'none'} lvl=${state.level.toFixed(2)}`
+            + ` starts=${runtime.wakeStarts} fails=${runtime.wakeFails} resp=${runtime.wakeResponses} lag=${runtime.wakeLagMs ?? 0} stall=${runtime.wakeStalls ?? 0} pre=${Boolean(runtime.prefixPcm)}`
+            + ` unv=${runtime.unvSends ?? 0} preDrop=${runtime.preDrops ?? 0}`
+            + ` spk=${state.speakIndex ?? 0}/${state.speakTotal ?? 0}` + ` skip=${state.speakSkipped ?? 0}` + ` bpk=${(runtime.bargePeak ?? 0).toFixed(3)} echo=${(runtime.bargeEcho ?? 0).toFixed(3)} bsc2=${runtime.bargeScores ?? 0}/${(runtime.bargeBest ?? 0).toFixed(2)} berr=${String(runtime.bargeError ?? "").slice(0, 24)}` + ` ctx=${runtime.wakeCapture?.context?.state ?? 'none'} lvl=${state.level.toFixed(2)}`
             + ` el=${Math.round((Date.now() - (runtime.wakeStartedAt || Date.now())) / 1000)} ring=${(runtime.wakeRing.samples / 16000).toFixed(1)}s segs=${runtime.wakeSegs} smp=${runtime.wakeSegSamples} segtxt=${runtime.wakeSegText}` + ` hits=${runtime.wakeHits} calls=${runtime.wakeCalls} peak=${runtime.wakePeak.toFixed(3)} sr=${runtime.wakeCapture?.context?.sampleRate ?? 0} txt=${(runtime.wakeLastText || '').slice(0, 30)}` + ` host=${runtime.wakeHost ? (runtime.wakeHost.speech ? 'sp' : 'sil') + '/' + runtime.wakeHost.silenceMs : 'none'}`
             + ` err=${String(state.error).slice(0, 40)} cerr=${String(runtime.lastCaptureError ?? '').slice(0, 32)}`
-            + ` out=${store.get().preferences.output} actx=${runtime.audioContext?.state ?? 'none'} gain=${(runtime.playGain?.gain?.value ?? -1).toFixed(2)} muted=${Boolean(runtime.bargeMuted)}`
         },
         /**
          * Сторож застрявшей фазы: если запись не идёт, звука нет и ответ не
@@ -2954,6 +3879,7 @@ window.__ModuleLoader__.load({
          */
         watchdog() {
           return setInterval(() => {
+            controller.refreshWakeHealth()
             const state = store.get()
             if (state.phase === 'idle') { runtime.stuckPhase = ''; runtime.stuckSince = 0; return }
             if (runtime.capture || runtime.starting || runtime.pending || runtime.ttsAbort || runtime.audio) {
@@ -2969,12 +3895,47 @@ window.__ModuleLoader__.load({
             if (Date.now() - runtime.stuckSince < 20000) return
             runtime.stuckPhase = ''
             runtime.stuckSince = 0
-            store.set({ phase: 'idle', enabled: false, level: 0 })
+            // Тумблер принадлежит пользователю: раньше сторож гасил enabled, и
+            // голос пропадал до ручного включения («вслух перестал отвечать»).
+            // Теперь только снимаем застрявшее ожидание ответа и возвращаем
+            // прослушивание имени.
+            runtime.pending = undefined
+            runtime.speechCanceled = false
             runtime.wakeNextAt = 0
+            store.set({ phase: 'idle', level: 0 })
             void controller.ensureWake()
           }, 2000)
         },
+        /**
+         * Честное «не слышу» для кнопки микрофона: тумблер включён, а поток
+         * прослушивания имени не держится. Считаем это только по сторожу раз в
+         * две секунды и только когда тишина длится не меньше WAKE_STALL_MS:
+         * короткие паузы между циклами (стоп прослушивания перед записью,
+         * ответ, перезапуск) глухотой не считаются, иначе кнопка мигала бы
+         * предупреждением между ходами.
+         *
+         * Состояние берём из стора, а не из внутренних флагов: попытки открыть
+         * микрофон идут фоном, и по ним «тишина» дёргалась бы на каждом такте.
+         */
+        refreshWakeHealth() {
+          const state = store.get()
+          const healthy = state.preferences.micOn !== true
+            || state.preferences.wakeEnabled !== true
+            || state.phase !== 'idle'
+            || state.wakeListening === true
+          if (healthy) {
+            runtime.stalledSince = 0
+            if (state.micStalled === true) store.set({ micStalled: false })
+            return
+          }
+          if (!runtime.stalledSince) { runtime.stalledSince = Date.now(); return }
+          if (Date.now() - runtime.stalledSince < WAKE_STALL_MS) return
+          if (state.micStalled !== true) store.set({ micStalled: true })
+        },
       }
+      // Токен не приняли даже после нового рукопожатия: HTTP-слой просит
+      // показать это один раз, текст берём из словаря текущей локали.
+      reconnectNotice = () => { controller.notice(store.get().strings.reconnect) }
       return controller
     }
 
@@ -3061,30 +4022,275 @@ window.__ModuleLoader__.load({
       font: 'inherit', lineHeight: 1.2,
     }
 
-    function levelBars(level) {
-      return h('span', { style: { display: 'inline-flex', alignItems: 'flex-end', gap: 2, height: 16 }, 'aria-hidden': true },
-        Array.from({ length: 5 }, (_, index) => {
-          const active = level * 5 > index
-          return h('span', {
-            key: index,
-            style: {
-              width: 3,
-              height: 5 + index * 2,
-              borderRadius: 2,
-              background: active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-state-idle-primary)',
-              opacity: active ? 1 : 0.5,
-            },
-          })
-        }))
+    /** Короткий текст для плашки: одна строка, не длиннее HUD_TEXT_LIMIT. */
+    function hudSnippet(text) {
+      const value = String(text ?? '').replace(/\s+/g, ' ').trim()
+      if (value === '') return ''
+      return value.length > HUD_TEXT_LIMIT ? `${value.slice(0, HUD_TEXT_LIMIT - 1)}…` : value
     }
 
-    function phaseLabel(strings, phase, preferences) {
-      if (phase === 'starting') return strings.starting
-      if (phase === 'listening') return preferences.mode === 'hold' ? strings.holdPrompt : strings.listening
-      if (phase === 'transcribing') return strings.transcribing
-      if (phase === 'thinking') return strings.thinking
-      if (phase === 'speaking') return strings.speaking
-      return strings.idle
+    /** Подставить значение в строку словаря: `{n}` / `{s}`. */
+    function fill(template, value) {
+      return String(template ?? '').replace(/\{(?:n|s)\}/g, String(value))
+    }
+
+    /** Вкладка скрыта: опрос очереди и плашка в этом состоянии бессмысленны. */
+    function isHidden() {
+      try { return typeof document !== 'undefined' && document.visibilityState === 'hidden' }
+      catch { return false }
+    }
+
+    /**
+     * Подписка на возврат вкладки: очередь перечитывается сразу, а не через
+     * тик опроса. Без DOM (тесты, SSR) — пустая уборка.
+     * @param {() => void} handler
+     * @returns {() => void} уборка
+     */
+    function watchVisibility(handler) {
+      const remove = () => {}
+      try {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return remove
+        document.addEventListener('visibilitychange', handler)
+        return () => { try { document.removeEventListener('visibilitychange', handler) } catch { /* уже снят */ } }
+      } catch { return remove }
+    }
+
+    /** Описание действия в плашке: одна строка, не длиннее APPROVAL_TEXT_LIMIT. */
+    function approvalSnippet(text) {
+      const value = String(text ?? '').replace(/\s+/g, ' ').trim()
+      if (value === '') return ''
+      return value.length > APPROVAL_TEXT_LIMIT ? `${value.slice(0, APPROVAL_TEXT_LIMIT - 1)}…` : value
+    }
+
+    /**
+     * Живые ожидающие подтверждения. Хост убирает истёкшие из своей очереди,
+     * но между опросами клиент держит старый снимок и не должен показывать
+     * вопрос, на который уже нельзя ответить.
+     * @param {object} state снимок стора
+     * @param {number} [now]
+     * @returns {object[]}
+     */
+    function liveApprovals(state, now) {
+      const actions = Array.isArray(state?.pendingApprovals) ? state.pendingApprovals : []
+      const at = Number.isFinite(now) ? now : Date.now()
+      return actions.filter((action) => {
+        if (!action || action.id === undefined) return false
+        const expiresAt = Number(action.expiresAt)
+        return !Number.isFinite(expiresAt) || expiresAt > at
+      })
+    }
+
+    /** Остаток времени действия в секундах; undefined — срока нет. */
+    function secondsLeft(expiresAt, now) {
+      const value = Number(expiresAt)
+      if (!Number.isFinite(value)) return undefined
+      return Math.max(0, Math.ceil((value - now) / 1000))
+    }
+
+    /**
+     * Снимок первого ожидающего подтверждения для плашки: само действие, его
+     * номер в очереди, тир, сколько ещё ждёт и сколько секунд осталось.
+     * @param {object} state снимок стора
+     * @returns {{ action: object, number: number, extra: number, tier: string, seconds: number|undefined }|undefined}
+     */
+    function approvalView(state) {
+      const now = Number.isFinite(state?.approvalNow) && state.approvalNow > 0 ? state.approvalNow : Date.now()
+      const actions = Array.isArray(state?.pendingApprovals) ? state.pendingApprovals : []
+      const live = liveApprovals(state, now)
+      if (live.length === 0) return undefined
+      const action = live[0]
+      const index = actions.indexOf(action)
+      return {
+        action,
+        number: index >= 0 ? index + 1 : 1,
+        extra: live.length - 1,
+        tier: String(action.tier ?? ''),
+        seconds: secondsLeft(action.expiresAt, now),
+      }
+    }
+
+    // Голосовой ответ «да/нет» на вопрос подтверждения. Разбор консервативный:
+    // фраза принимается, только если целиком собрана из слов ответа. Иначе
+    // «открой блокнот» при ожидающем действии ушло бы не в чат, а в очередь
+    // разрешений — то есть команда была бы съедена.
+    const DECISION_CORE = new Set([
+      'да', 'нет', 'неа', 'ага', 'угу', 'ок', 'окей', 'ok', 'yes', 'no', 'nope', 'yeah',
+      'отмена', 'отменить', 'отменяю', 'cancel',
+      'всегда', 'все', 'all', 'always',
+      'разрешить', 'запретить', 'подтвердить', 'принять', 'отклонить',
+      'подтверждаю', 'разрешаю', 'запрещаю', 'отклоняю', 'одобряю', 'принимаю',
+      'approve', 'deny', 'confirm', 'allow',
+    ])
+    // Явные глаголы согласия/отказа: только они разрешают длинную фразу.
+    const DECISION_STRONG = new Set([
+      'подтверждаю', 'разрешаю', 'запрещаю', 'отклоняю', 'одобряю', 'принимаю',
+      'approve', 'deny', 'confirm',
+    ])
+    // Слова-обёртки, которые не меняют смысл ответа: «да, всё верно».
+    const DECISION_FILLERS = new Set([
+      'не', 'надо', 'нужно', 'можно', 'пожалуйста', 'пожалуиста', 'ну', 'так',
+      'хорошо', 'ладно', 'конечно', 'верно', 'точно', 'спасибо', 'это', 'то',
+      'действие', 'номер', 'подтверждение', 'please',
+    ])
+    // Названный номер действия: «номер два», «второй», «3».
+    const ORDINAL_WORDS = {
+      1: 1, один: 1, первый: 1, первое: 1, first: 1,
+      2: 2, два: 2, две: 2, второй: 2, второе: 2, second: 2,
+      3: 3, три: 3, третий: 3, третье: 3, third: 3,
+      4: 4, четыре: 4, четвертый: 4, четвертое: 4, fourth: 4,
+      5: 5, пять: 5, пятый: 5, пятое: 5, fifth: 5,
+    }
+    // Фразы длиннее этого числа слов принимаются только с явным глаголом.
+    const DECISION_MAX_WORDS = 4
+
+    /** Слова фразы в нижнем регистре без пунктуации и «ё». */
+    function decisionWords(text) {
+      const normalized = String(text ?? '').toLowerCase().replace(/ё/g, 'е')
+        .replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+      return normalized === '' ? [] : normalized.split(' ')
+    }
+
+    /** Похоже ли распознанное на ответ «да/нет» ожидающему подтверждению. */
+    function looksLikeDecision(text) {
+      const words = decisionWords(text)
+      if (words.length === 0) return false
+      // Незнакомое слово — это команда, а не ответ: её место в чате.
+      for (const word of words) {
+        if (DECISION_CORE.has(word) || DECISION_FILLERS.has(word)) continue
+        if (ORDINAL_WORDS[word] !== undefined) continue
+        return false
+      }
+      if (words.length > DECISION_MAX_WORDS && !words.some((word) => DECISION_STRONG.has(word))) return false
+      return words.some((word) => DECISION_CORE.has(word) || ORDINAL_WORDS[word] !== undefined)
+    }
+
+    /**
+     * Номер действия, названный в фразе. undefined — номер не назван, и ответ
+     * относится к первому ожидающему.
+     * @returns {number|undefined}
+     */
+    function decisionTargetNumber(text) {
+      for (const word of decisionWords(text)) {
+        const value = ORDINAL_WORDS[word]
+        if (value !== undefined) return value
+      }
+      return undefined
+    }
+
+    /**
+     * Что микрофон делает прямо сейчас. Раньше синий цвет значил только
+     * «включён», хотя микрофон мог быть глухим, занятым записью или чтением.
+     * @param {object} state снимок стора
+     * @returns {'off' | 'waiting' | 'deaf' | 'active' | 'on'}
+     */
+    function micState(state) {
+      if (state.preferences.micOn !== true) return 'off'
+      if (state.phase !== 'idle') return 'active'
+      if (state.wakeListening) return 'waiting'
+      // Включён, а прослушивания нет дольше пары секунд (сторож): поток не
+      // открылся. Честное «не слышу» вместо «синяя — значит всё хорошо».
+      // Короткие переходные паузы (конец записи, чтение ответа) сюда не
+      // попадают: сторож ставит флаг только когда тишина затянулась.
+      return state.micStalled === true ? 'deaf' : 'on'
+    }
+
+    /** Подпись кнопки микрофона соответствует её состоянию, а не тумблеру. */
+    function micTitle(strings, state) {
+      const mode = micState(state)
+      if (mode === 'off') return strings.micOffTitle
+      if (mode === 'deaf') return strings.micDeafTitle
+      if (mode === 'active') return strings.micPhaseTitles?.[state.phase] ?? strings.micWaitingTitle
+      if (mode === 'waiting') return strings.micWaitingTitle
+      return strings.micOnTitle
+    }
+
+    /** Фазы, во время которых человеку полезно видеть, что именно услышали. */
+    const HUD_PHASE_KEYS = {
+      starting: 'hudStarting',
+      listening: 'hudRecording',
+      transcribing: 'hudTranscribing',
+      thinking: 'hudThinking',
+      speaking: 'hudSpeaking',
+    }
+    const HUD_HEARD_PHASES = new Set(['starting', 'listening', 'transcribing'])
+
+    /**
+     * Что показать в плашке. Одна плашка, без накопления: сначала ожидающее
+     * подтверждение (на него нужно ответить), потом ошибка, потом активная
+     * фаза, потом разовое сообщение.
+     * @returns {{ tone: 'approval'|'error'|'active'|'notice', text: string, detail: string, stop: boolean, approval?: object } | undefined}
+     */
+    function hudView(state) {
+      const strings = state.strings
+      // Подтверждение выше остальных сообщений: агент стоит и ждёт ответа,
+      // и без плашки вопрос вообще не виден.
+      const approval = approvalView(state)
+      if (approval) return { tone: 'approval', text: '', detail: '', stop: false, approval }
+      const error = String(state.error ?? '').trim()
+      if (error !== '') return { tone: 'error', text: error, detail: '', stop: false }
+      const phaseKey = HUD_PHASE_KEYS[state.phase]
+      const phaseText = phaseKey ? String(strings[phaseKey] ?? '') : ''
+      if (phaseText !== '') {
+        const heard = hudSnippet(state.wakeText)
+        const notice = String(state.notice ?? '').trim()
+        return {
+          tone: 'active',
+          text: phaseText,
+          detail: heard !== '' && HUD_HEARD_PHASES.has(state.phase) ? `${strings.hudHeard}: ${heard}` : notice,
+          stop: state.phase === 'speaking',
+        }
+      }
+      const notice = String(state.notice ?? '').trim()
+      if (notice !== '') return { tone: 'notice', text: notice, detail: '', stop: false }
+      const note = String(state.hudNote ?? '').trim()
+      if (note !== '') return { tone: 'notice', text: note, detail: '', stop: false }
+      return undefined
+    }
+
+    /**
+     * Оформление интерактивных элементов: видимый фокус, наведение и индикатор
+     * активности. Отдельный <style>, потому что `:focus-visible` и `:hover`
+     * нельзя выразить инлайновым style; цвета — только токены темы.
+     */
+    const UI_STYLES = `
+[data-vd-control] { background: transparent; outline: none; transition: background-color 120ms ease-out; }
+[data-vd-control]:hover { background: var(--dsw-alias-interactive-bg-hover); }
+[data-vd-control]:active { background: var(--dsw-alias-interactive-bg-hover-solid); }
+[data-vd-control]:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+[data-vd-control][data-vd-state='deaf']:focus-visible { outline-color: var(--dsw-alias-state-warn-primary); }
+@keyframes vd-breathe { 0%, 100% { opacity: 1 } 50% { opacity: .35 } }
+[data-vd-active]::after {
+  content: ''; position: absolute; right: 2px; bottom: 2px; width: 6px; height: 6px;
+  box-sizing: border-box; border-radius: 50%;
+  background: var(--dsw-alias-brand-primary);
+  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1);
+  animation: vd-breathe 1400ms ease-in-out infinite;
+}
+[data-vd-hud-dot] { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-brand-primary); animation: vd-breathe 1400ms ease-in-out infinite; }
+[data-vd-hud-dot='error'] { background: var(--dsw-alias-state-error-primary); animation: none; }
+[data-vd-hud-dot='notice'] { background: var(--dsw-alias-label-secondary); animation: none; }
+[data-vd-hud-dot='warn'] { background: var(--dsw-alias-state-warn-primary); animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  [data-vd-active]::after, [data-vd-hud-dot] { animation: none; }
+  [data-vd-control] { transition: none; }
+}
+`
+
+    /**
+     * Один <style> на страницу: повторная загрузка плагина не плодит копии.
+     * @returns {() => void} уборка
+     */
+    function installUiStyles() {
+      const remove = () => {}
+      try {
+        if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') return remove
+        if (document.getElementById('voice-dialog-ui-styles')) return remove
+        const style = document.createElement('style')
+        style.id = 'voice-dialog-ui-styles'
+        style.textContent = UI_STYLES
+        document.head.appendChild(style)
+        return () => { try { style.remove() } catch { /* уже убран */ } }
+      } catch { return remove }
     }
 
     function MicButton(props) {
@@ -3133,27 +4339,41 @@ window.__ModuleLoader__.load({
         toggle()
       }
 
-      const title = micOn ? strings.micOnTitle : strings.micOffTitle
+      // Три состояния вместо двух: выключен, жду имя, работаю (запись,
+      // распознавание, ответ, чтение). Плюс честное «не слышу», когда тумблер
+      // включён, а прослушивание не поднялось.
+      const mode = micState(state)
+      const title = micTitle(strings, state)
+      const color = mode === 'off' ? 'var(--dsw-alias-label-secondary)'
+        : mode === 'deaf' ? 'var(--dsw-alias-state-warn-primary)'
+          : 'var(--dsw-alias-brand-primary)'
       return h('button', {
         type: 'button',
         title,
         'aria-label': title,
         'aria-pressed': micOn,
+        'data-dsh-plugin': '@local/voice-dialog',
+        'data-vd-control': '',
+        'data-vd-state': mode,
+        // Пульсирующая точка появляется только у активной работы и не меняет
+        // размер кнопки: иконка остаётся 20 px в 28×28.
+        'data-vd-active': mode === 'active' ? '' : undefined,
         onClick: toggle,
         onKeyDown,
         style: {
           ...buttonBase,
+          // Фон и обводку фокуса рисует stylesheet: инлайновый background
+          // перебил бы :hover, а :focus-visible инлайном не выражается.
+          background: undefined,
           position: 'relative',
           width: 28,
           height: 28,
           padding: 0,
           border: 'none',
-          outline: 'none',
-          background: 'transparent',
-          color: micOn ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+          color,
         },
       },
-      h(CapybaraIcon, { size: 20, muted: !micOn }))
+      h(CapybaraIcon, { size: 20, muted: mode === 'off' }))
     }
 
     /**
@@ -3170,15 +4390,19 @@ window.__ModuleLoader__.load({
         title: voice ? strings.voiceOn : strings.voiceOff,
         'aria-label': voice ? strings.voiceOn : strings.voiceOff,
         'aria-pressed': voice,
+        'data-dsh-plugin': '@local/voice-dialog',
+        'data-vd-control': '',
+        'data-vd-state': voice ? 'on' : 'off',
         onClick: () => controller.setPreferences({ output: voice ? 'text' : 'voice' }),
         style: {
           ...buttonBase,
+          // Как и у микрофона: hover и focus-visible живут в stylesheet, иначе
+          // инлайновый фон перебивал бы :hover.
+          background: undefined,
           width: 30,
           height: 30,
           padding: 0,
           border: 'none',
-          outline: 'none',
-          background: 'transparent',
           color: voice ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
         },
       }, voice ? h(SpeakerIcon, { size: 28 }) : h(SpeakerOffIcon, { size: 28 }))
@@ -3199,6 +4423,185 @@ window.__ModuleLoader__.load({
           color: 'var(--dsw-alias-state-error-primary)',
         },
       }, state.error)
+    }
+
+    /**
+     * Плашка подтверждения в той же `shell.overlay`: что именно ассистент
+     * собирается сделать, под каким номером это действие в очереди, насколько
+     * оно рискованное и сколько ещё ждёт ответа. Три ответа — «Разрешить»,
+     * «Запретить», «Всегда разрешать»; клики ловят только кнопки, поэтому
+     * композер и чат под плашкой остаются рабочими.
+     *
+     * Тир `high` — предупреждающий цвет, `role="alert"` и `aria-live="assertive"`:
+     * запись файла или запуск программы не должны проскочить незамеченными.
+     * Остальные тиры объявляются вежливо, чтобы не перебивать чтение ответа.
+     */
+    function ApprovalHud(props) {
+      const { controller, strings, approval } = props
+      const { action, number, extra, tier, seconds } = approval
+      const high = tier === 'high'
+      const note = String(props.note ?? '').trim()
+      const warn = 'var(--dsw-alias-state-warn-primary)'
+      /** Ответ на вопрос: одна кнопка — одно решение, без подтверждений. */
+      const answer = (approved, remember) => {
+        void controller.decideApproval(action, { approved, remember })
+      }
+      const answerButton = (label, approved, remember, primary) => h('button', {
+        type: 'button',
+        'data-vd-control': '',
+        'data-vd-answer': remember === true ? 'always' : approved === true ? 'approve' : 'deny',
+        title: label,
+        'aria-label': label,
+        onClick: () => answer(approved, remember),
+        style: {
+          display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+          flex: '0 0 auto', minWidth: 56, minHeight: 28, padding: '4px 10px',
+          boxSizing: 'border-box', borderRadius: 8,
+          border: primary ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid var(--dsw-alias-border-l1)',
+          // Вторичные кнопки берут фон из stylesheet: иначе инлайновый
+          // `transparent` перебивал бы :hover.
+          background: primary ? 'var(--dsw-alias-brand-primary)' : undefined,
+          color: primary ? 'var(--dsw-alias-bg-base)' : 'var(--dsw-alias-label-primary)',
+          font: 'inherit', fontSize: 12, lineHeight: '16px',
+          cursor: 'pointer',
+          // Клики ловят только ответы: остальная плашка прозрачна для мыши.
+          pointerEvents: 'auto',
+        },
+      }, label)
+      return h('div', {
+        role: high ? 'alert' : 'status',
+        'aria-live': high ? 'assertive' : 'polite',
+        // Ответы в плашке меняются целиком: атомарное объявление повторяло бы
+        // уже прочитанное.
+        'aria-atomic': 'false',
+        'data-vd-hud': 'approval',
+        'data-vd-approval': high ? 'high' : 'normal',
+        style: {
+          pointerEvents: 'none', display: 'flex', flexDirection: 'column', gap: 6,
+          boxSizing: 'border-box', maxWidth: 'min(92vw, 520px)', padding: '8px 12px',
+          borderRadius: 12,
+          border: `1px solid ${high ? warn : 'var(--dsw-alias-border-l1)'}`,
+          background: 'var(--dsw-alias-bg-layer-1)',
+          color: 'var(--dsw-alias-label-primary)',
+          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.18)',
+          fontSize: 12, lineHeight: '16px',
+        },
+      },
+      // Первая строка переносится: на узком экране тир и остаток времени уходят
+      // на свою строку, а описание получает всю ширину — иначе 120 символов
+      // сжимались бы в узкий столбик в пять строк.
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', columnGap: 8, rowGap: 2, minWidth: 0 } },
+        h('span', {
+          'data-vd-hud-dot': high ? 'warn' : 'notice',
+          'aria-hidden': true,
+          // Точка выровнена по первой строке описания, а не по верху бокса.
+          style: { marginTop: 5 },
+        }),
+        // Номер действия в очереди: по нему голосовой ответ «номер два»
+        // находит нужный пункт.
+        h('span', {
+          'data-vd-approval-number': String(number),
+          style: { flex: '0 0 auto', fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
+        }, `№ ${number}`),
+        h('span', {
+          // Описание вопроса читают перед нажатием: 120 символов влезают в
+          // две строки, а не обрезаются многоточием в одну.
+          style: { flex: '1 1 180px', minWidth: 0, overflow: 'hidden', wordBreak: 'break-word' },
+        }, approvalSnippet(action.description)),
+        h('span', {
+          style: {
+            flex: '0 0 auto', marginLeft: 'auto', display: 'inline-flex', gap: 6,
+            color: high ? warn : 'var(--dsw-alias-label-secondary)',
+          },
+        },
+        high ? strings.tierHigh : tier,
+        seconds !== undefined
+          ? h('span', { 'data-vd-expires': String(seconds) }, fill(strings.expiresIn, seconds))
+          : null)),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+        answerButton(strings.approve, true, false, true),
+        answerButton(strings.deny, false, false, false),
+        answerButton(strings.alwaysAllow, true, true, false),
+        extra > 0
+          ? h('span', {
+            'data-vd-pending-count': String(extra),
+            style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)' },
+          }, fill(strings.pendingCount, extra))
+          : null),
+      note !== ''
+        ? h('span', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)' } }, note)
+        : null)
+    }
+
+    /**
+     * Плашка состояния в `shell.overlay`: в чате видно, что ассистент делает
+     * (записываю, распознаю, думаю, говорю), что он услышал и почему молчит.
+     * Раньше эти сообщения были видны только на странице настроек.
+     *
+     * Место — по центру сверху: слой платформы лежит над колонками и не
+     * пересекается с композером, его меню и кнопкой отправки, которые живут
+     * внизу. Плашка гаснет сама (фаза или таймер сообщения), не накапливается
+     * и не перехватывает клики: `pointer-events` включён только у кнопок.
+     */
+    function AssistantHud(props) {
+      const { controller } = props
+      const state = useStore(controller.store)
+      const view = hudView(state)
+      if (!view) return null
+      const strings = state.strings
+      const tone = view.tone
+      return h('div', {
+        'data-dsh-plugin': '@local/voice-dialog',
+        'data-dsh-part': 'assistant-hud',
+        style: {
+          position: 'absolute', left: 0, right: 0,
+          top: 'calc(var(--dsh-frame-overlay-top, 20px) + 8px)',
+          display: 'flex', justifyContent: 'center', padding: '0 16px',
+          pointerEvents: 'none',
+        },
+      }, tone === 'approval' ? h(ApprovalHud, {
+        controller,
+        strings,
+        approval: view.approval,
+        note: state.approvalNote,
+      }) : h('div', {
+        role: tone === 'error' ? 'alert' : 'status',
+        'aria-live': tone === 'error' ? 'assertive' : 'polite',
+        'aria-atomic': 'true',
+        'data-vd-hud': tone,
+        style: {
+          pointerEvents: 'none', display: 'flex', alignItems: 'center', gap: 8,
+          boxSizing: 'border-box', maxWidth: 'min(92vw, 460px)', padding: '7px 12px',
+          borderRadius: 999, border: '1px solid var(--dsw-alias-border-l1)',
+          background: 'var(--dsw-alias-bg-layer-1)',
+          color: tone === 'error' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-primary)',
+          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.18)',
+          fontSize: 12, lineHeight: '16px',
+        },
+      },
+      h('span', { 'data-vd-hud-dot': tone, 'aria-hidden': true }),
+      h('span', {
+        style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      },
+      view.text,
+      view.detail !== ''
+        ? h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, ` · ${view.detail}`)
+        : null),
+      view.stop ? h('button', {
+        type: 'button',
+        'data-vd-control': '',
+        title: strings.stop,
+        'aria-label': strings.stop,
+        onClick: () => { controller.stopReading() },
+        style: {
+          display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+          flex: '0 0 auto', width: 28, height: 28, marginLeft: 2, padding: 0,
+          borderRadius: 8, border: 'none', cursor: 'pointer',
+          color: 'var(--dsw-alias-label-primary)',
+          // Единственный элемент плашки, который ловит клики.
+          pointerEvents: 'auto',
+        },
+      }, h(StopIcon, { size: 14 })) : null))
     }
 
     function RowLabel({ children }) {
@@ -3227,6 +4630,10 @@ window.__ModuleLoader__.load({
       useEffect(() => { void controller.refreshEngine() }, [])
       const workerLabel = state.engine.worker === 'ready' ? strings.workerReady
         : state.engine.worker === 'starting' ? strings.workerStarting : strings.workerStopped
+      // Медленный режим — это локальный движок с откатом. Если хостовый GigaAM
+      // доступен, распознавание идёт через него, и строка про медленный режим
+      // врала бы: degraded остаётся от прежних сбоев.
+      const slowAsr = state.engine.degraded === true && state.engine.hostAsr?.available !== true
       const mark = (ready) => !state.engine.checked ? strings.checking
         : ready ? h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } }, strings.ready)
           : h('span', { style: { color: 'var(--dsw-alias-state-warn-primary)' } }, strings.missing)
@@ -3244,6 +4651,13 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
             h(Choice, { label: strings.replyVoice, selected: preferences.output === 'voice', onClick: () => controller.setPreferences({ output: 'voice' }) }),
             h(Choice, { label: strings.replyText, selected: preferences.output === 'text', onClick: () => controller.setPreferences({ output: 'text' }) }))),
+        // Раннее начало: озвучиваем готовые фразы, пока ответ ещё печатается.
+        h('div', null,
+          h(RowLabel, null, strings.speechStreamTitle),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            h(Choice, { label: strings.speechStreamOn, selected: preferences.speechStream !== false, onClick: () => controller.setPreferences({ speechStream: true }) }),
+            h(Choice, { label: strings.speechStreamOff, selected: preferences.speechStream === false, onClick: () => controller.setPreferences({ speechStream: false }) })),
+          h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6 } }, strings.speechStreamHint)),
         h('div', null,
           h(RowLabel, null, strings.wakeTitle),
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
@@ -3354,6 +4768,18 @@ window.__ModuleLoader__.load({
               ? (state.wakeListening ? strings.wakeArmed : `${strings.idle} (${state.phase})`)
               : strings.micOffState),
             h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, `${strings.recognized}: ${state.heardText || '—'} · KWS ${Number(state.wakeScore ?? 0).toFixed(2)}`),
+            // Медленный режим распознавания: движок отдаёт degraded и причину,
+            // и человек видит, почему команда думает секундами, а не мгновение.
+            h('div', {
+              style: {
+                fontSize: 11,
+                color: slowAsr
+                  ? 'var(--dsw-alias-state-warn-primary)'
+                  : 'var(--dsw-alias-label-secondary)',
+              },
+            }, slowAsr
+              ? `${strings.asrSlow}${state.engine.degradedReason ? `: ${String(state.engine.degradedReason).slice(0, 80)}` : ''}`
+              : strings.asrFast),
             state.engine.lastError ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 11 } }, state.engine.lastError) : null,
             state.error !== '' ? h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 11 } }, state.error) : null,
             state.notice !== '' ? h('div', { style: { color: 'var(--dsw-alias-state-warn-primary)', fontSize: 11 } }, state.notice) : null)),
@@ -3364,7 +4790,7 @@ window.__ModuleLoader__.load({
               try {
                 await controller.testVoice(strings.testPhrase)
               } catch (error) {
-                controller.fail(`${strings.engineError}: ${error instanceof Error ? error.message : String(error)}`)
+                controller.fail(errorText(error, strings))
               }
             })() },
             style: { ...buttonBase, padding: '6px 12px', fontSize: 12 },
@@ -3388,12 +4814,12 @@ window.__ModuleLoader__.load({
       const { controller } = props
       const state = useStore(controller.store)
       const strings = state.strings
-      const [profile, setProfile] = React.useState({ persona: '', address: '', corrections: '', facts: '' })
+      const [profile, setProfile] = React.useState({ persona: '', address: '', corrections: '', facts: '', scope: 'all' })
       const [status, setStatus] = React.useState('')
 
       React.useEffect(() => {
         let alive = true
-        fetch(`${BASE}/assistant`, { signal: AbortSignal.timeout(8000) })
+        apiFetch(`${BASE}/assistant`, { signal: AbortSignal.timeout(8000) })
           .then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
           .then((value) => {
             if (!alive) return
@@ -3402,6 +4828,7 @@ window.__ModuleLoader__.load({
               address: String(value.address ?? ''),
               corrections: String(value.corrections ?? ''),
               facts: String(value.facts ?? ''),
+              scope: value.scope === 'assistant' || value.scope === 'off' ? value.scope : 'all',
             })
           })
           .catch(() => { if (alive) setStatus(strings.profileError) })
@@ -3411,7 +4838,7 @@ window.__ModuleLoader__.load({
       const save = async () => {
         setStatus('')
         try {
-          const response = await fetch(`${BASE}/assistant`, {
+          const response = await apiFetch(`${BASE}/assistant`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(profile),
@@ -3423,7 +4850,8 @@ window.__ModuleLoader__.load({
             persona: String(value.persona ?? ''),
             address: String(value.address ?? ''),
             corrections: String(value.corrections ?? ''),
-              facts: String(value.facts ?? ''),
+            facts: String(value.facts ?? ''),
+            scope: value.scope === 'assistant' || value.scope === 'off' ? value.scope : 'all',
           })
           setStatus(strings.profileSaved)
         } catch { setStatus(strings.profileError) }
@@ -3493,6 +4921,25 @@ window.__ModuleLoader__.load({
           onChange: (event) => setProfile({ ...profile, facts: event.target.value }),
         }),
         h('div', { style: hint }, strings.factsHint)),
+      h('div', null,
+        h(RowLabel, null, strings.scopeTitle),
+        h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+          h(Choice, {
+            label: strings.scopeAll,
+            selected: profile.scope === 'all',
+            onClick: () => setProfile({ ...profile, scope: 'all' }),
+          }),
+          h(Choice, {
+            label: strings.scopeAssistant,
+            selected: profile.scope === 'assistant',
+            onClick: () => setProfile({ ...profile, scope: 'assistant' }),
+          }),
+          h(Choice, {
+            label: strings.scopeOff,
+            selected: profile.scope === 'off',
+            onClick: () => setProfile({ ...profile, scope: 'off' }),
+          })),
+        h('div', { style: hint }, strings.scopeHint)),
       h('div', { style: { display: 'flex', gap: 10, alignItems: 'center' } },
         h('button', {
           type: 'button',
@@ -3531,26 +4978,81 @@ window.__ModuleLoader__.load({
         // иначе первое «Валера» пропадает в «глухую» секунду.
         const wakeTick = setInterval(() => { void controller.ensureWake() }, 400)
         const stuckTick = controller.watchdog()
+        // Ожидающие подтверждения: опрос раз в две секунды и тиканье плашки,
+        // чтобы остаток времени уменьшался, а истёкшее действие гасло само.
+        // Пока вкладка скрыта, опрос не идёт — это проверяет сам refreshPending.
+        const pendingTick = setInterval(() => { void controller.refreshPending() }, PENDING_POLL_MS)
+        const approvalTick = setInterval(() => {
+          if (liveApprovals(controller.store.get()).length === 0) return
+          controller.store.set({ approvalNow: Date.now() })
+        }, 1000)
+        // Вернулись во вкладку — перечитываем сразу, не ждём тика.
+        const stopVisibility = watchVisibility(() => { void controller.refreshPending() })
         // Жест пользователя снимает блокировку автовоспроизведения с аудиоконтекста.
         const resumeAudio = () => { controller.resumeAudio() }
         window.addEventListener('pointerdown', resumeAudio, { once: true })
         window.addEventListener('keydown', resumeAudio, { once: true })
-        // Горячая клавиша Ctrl+Alt+V: включить/выключить ассистента, не трогая мышь.
-        // Работает, пока окно DSH в фокусе: глобальный хоткей требует Electron-API,
-        // которого у клиентского плагина нет.
+        ctx.effect(() => () => {
+          clearInterval(wakeTick)
+          clearInterval(stuckTick)
+          clearInterval(pendingTick)
+          clearInterval(approvalTick)
+          stopVisibility()
+          window.removeEventListener('pointerdown', resumeAudio)
+          window.removeEventListener('keydown', resumeAudio)
+          void controller.stopWake()
+        })
+
+        // Первый опрос — без ожидания тика: если действие уже ждёт, вопрос
+        // виден сразу после загрузки страницы.
+        void controller.refreshPending()
+
+        // Оформление кнопок (focus-visible, hover, индикатор активности):
+        // один <style> на страницу, снимается вместе с плагином.
+        ctx.effect(() => installUiStyles())
+
+        // Горячая клавиша Ctrl+Alt+V: включить/выключить микрофон, не трогая мышь.
+        // Штатный путь — команда платформы: она видна в справке DSH, переназначается
+        // и получает детект конфликтов. Регистрация бросает при дубле id или
+        // пересечении дефолтов, поэтому при любой ошибке остаётся локальный
+        // обработчик, и работает ровно один из двух путей (иначе — двойное
+        // срабатывание на одно нажатие). Глобальных клавиш вне окна DSH нет:
+        // оба пути живут, пока окно в фокусе.
         const hotkey = (event) => {
           if (!event.ctrlKey || !event.altKey || event.code !== 'KeyV') return
           event.preventDefault()
           try { controller.toggleMic() } catch { /* гонка состояний не критична */ }
         }
-        window.addEventListener('keydown', hotkey)
-        ctx.effect(() => () => {
-          clearInterval(wakeTick)
-          clearInterval(stuckTick)
-          window.removeEventListener('pointerdown', resumeAudio)
-          window.removeEventListener('keydown', resumeAudio)
-          window.removeEventListener('keydown', hotkey)
-          void controller.stopWake()
+        ctx.effect(() => {
+          let disposeCommand
+          try {
+            const shortcuts = typeof ctx.get === 'function' ? ctx.get('shortcuts') : undefined
+            disposeCommand = shortcuts?.register({
+              id: 'voice-dialog.toggle-mic',
+              label: () => controller.store.get().strings.shortcutMic,
+              aliases: ['voice', 'microphone', 'mic', 'assistant'],
+              defaults: {
+                'desktop:macos': { code: 'KeyV', modifiers: ['primary', 'alt'] },
+                'desktop:windows': { code: 'KeyV', modifiers: ['primary', 'alt'] },
+                'desktop:linux': { code: 'KeyV', modifiers: ['primary', 'alt'] },
+                'web:macos': { code: 'KeyV', modifiers: ['primary', 'alt'] },
+                'web:windows': { code: 'KeyV', modifiers: ['primary', 'alt'] },
+                'web:linux': { code: 'KeyV', modifiers: ['primary', 'alt'] },
+              },
+              // Работает и в поле ввода: Ctrl+Alt+V не занят набором текста.
+              regions: ['page', 'editable'],
+              // В открытом модальном окне не перехватываем клавишу.
+              modals: [],
+              resolve: () => ({
+                status: 'handled',
+                run: () => { try { controller.toggleMic() } catch { /* гонка состояний */ } },
+              }),
+            })
+          } catch { disposeCommand = undefined }
+          if (typeof disposeCommand === 'function') return disposeCommand
+          // Сервиса нет или команда отклонена: локальный обработчик, ровно один.
+          window.addEventListener('keydown', hotkey)
+          return () => { window.removeEventListener('keydown', hotkey) }
         })
 
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
@@ -3568,6 +5070,16 @@ window.__ModuleLoader__.load({
           name: 'conversation.input.dock', id: 'voice-dialog-notice', order: 10,
           inject: () => ({ controller }),
         }, VoiceNotice))
+
+        // Транзиентная плашка состояния: «Записываю», «Распознаю», «Думаю»,
+        // «Говорю», «Услышал: …», ошибки и кнопка «Стоп» при чтении.
+        // shell.overlay — штатный слой платформы для таких поверхностей: он
+        // лежит над колонками, не прокручивается вместе с чатом и по умолчанию
+        // пропускает клики сквозь себя.
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay', id: 'voice-dialog-hud', order: 30,
+          inject: () => ({ controller }),
+        }, AssistantHud))
 
         // Левая колонка: отдельный пункт «Ассистент» рядом с плагинами,
         // автоматизациями и памятью. Настройки больше не привязаны к сессии.
@@ -3589,11 +5101,14 @@ window.__ModuleLoader__.load({
           }
         }))
 
+        // Рукопожатие прогреваем сразу, но без ожидания: рендер плагина от него
+        // не зависит, а первый же запрос к хосту застаёт токен готовым.
+        void ensureToken()
         void controller.refreshEngine()
         // Report the hosting surface once per module load: the Desktop shell and
         // the served Web page reach these routes through different carriers.
         try {
-          void fetch(`${BASE}/client-info`, {
+          void apiFetch(`${BASE}/client-info`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -3606,9 +5121,8 @@ window.__ModuleLoader__.load({
         // Диагностика: раз в 3 секунды отдаём состояние в /status (поле origin).
         // По ней видно, слушает ли клиент имя и что его блокирует.
         const pushDiag = () => {
-          const snapshot = controller.store.get()
           try {
-            void fetch(`${BASE}/client-info`, {
+            void apiFetch(`${BASE}/client-info`, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({
@@ -3628,4 +5142,3 @@ window.__ModuleLoader__.load({
 
 
 // end of voice dialog client bundle
-
