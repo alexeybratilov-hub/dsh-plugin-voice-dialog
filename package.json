@@ -1,0 +1,86 @@
+{
+  "name": "dsh-plugin-voice-dialog",
+  "version": "1.54.0",
+  "description": "Локальный голосовой ассистент для DSH: активация по имени своей KWS-моделью, распознавание GigaAM, один голос для русского и английского, непрерывное чтение любой длины. Всё офлайн.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "voice",
+    "speech",
+    "tts",
+    "asr",
+    "wake-word",
+    "silero",
+    "gigaam",
+    "offline"
+  ],
+  "license": "MIT",
+  "author": "voice-dialog contributors",
+  "type": "module",
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "package.json",
+    "lib",
+    "web",
+    "lib/toolbox.js",
+    "lib/actions-log.js",
+    "lib/approvals.js",
+    "lib/voice-decision.js",
+    "lib/pc/screenshot.ps1",
+    "locale",
+    "docs/*.md",
+    "docs/*.png",
+    "docs/demo/*.wav",
+    "docs/screenshots/*.png",
+    "scripts/*.mjs",
+    "scripts/*.ps1",
+    "engine/tts/*.py",
+    "engine/tts/setup.ps1",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "INSTALL.md"
+  ],
+  "scripts": {
+    "doctor": "node scripts/doctor.mjs",
+    "setup": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File engine/tts/setup.ps1",
+    "package": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-package.ps1",
+    "test": "node --test tests/*.test.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "dependencies": {
+    "sherpa-onnx-node": "^2.0.4"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexeybratilov-hub/dsh-plugin-voice-dialog.git"
+  },
+  "homepage": "https://github.com/alexeybratilov-hub/dsh-plugin-voice-dialog#readme",
+  "bugs": {
+    "url": "https://github.com/alexeybratilov-hub/dsh-plugin-voice-dialog/issues"
+  }
+}

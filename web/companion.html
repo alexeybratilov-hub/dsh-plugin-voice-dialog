@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Валера — капибара рядом</title>
+  <link rel="stylesheet" href="/companion.css">
+</head>
+<body>
+  <div id="app" class="app" data-mood="idle">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">Валера</span>
+        <span class="brand-role">капибара-помощник</span>
+      </div>
+      <button id="refresh-button" class="refresh" type="button" aria-label="Обновить состояние" title="Обновить">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4.5h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+
+    <section class="stage" aria-label="Валера">
+      <div class="avatar-card">
+        <svg class="capybara" viewBox="0 0 220 220" role="img" aria-label="Капибара Валера">
+          <defs>
+            <radialGradient id="sky" cx="35%" cy="20%" r="95%">
+              <stop offset="0" stop-color="#458e80"/>
+              <stop offset="0.55" stop-color="#226154"/>
+              <stop offset="1" stop-color="#123f3c"/>
+            </radialGradient>
+            <radialGradient id="fur" cx="38%" cy="24%" r="90%">
+              <stop offset="0" stop-color="#edc18e"/>
+              <stop offset="0.5" stop-color="#cc925d"/>
+              <stop offset="1" stop-color="#a16743"/>
+            </radialGradient>
+            <linearGradient id="muzzle" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#ffe8c9"/>
+              <stop offset="1" stop-color="#eec596"/>
+            </linearGradient>
+            <linearGradient id="scarf" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#66d6bf"/>
+              <stop offset="1" stop-color="#1c8c7f"/>
+            </linearGradient>
+          </defs>
+          <circle cx="110" cy="110" r="106" fill="url(#sky)"/>
+          <g class="orbits" fill="none" stroke="#bff8e8" stroke-width="1.2" opacity="0.35">
+            <circle cx="110" cy="110" r="92" stroke-dasharray="2 9"/>
+            <path d="M66 44h6M160 168h5M170 60h4"/>
+          </g>
+          <g class="capy">
+            <circle cx="54" cy="69" r="25" fill="#ac7650"/>
+            <circle cx="166" cy="69" r="25" fill="#ac7650"/>
+            <circle cx="54" cy="69" r="14" fill="#694737"/>
+            <circle cx="166" cy="69" r="14" fill="#694737"/>
+            <path d="M110 50C146 46 174 66 184 99C194 133 184 171 157 190C142 200 124 205 110 205C96 205 78 200 63 190C36 171 26 133 36 99C46 66 74 46 110 50Z" fill="url(#fur)"/>
+            <path d="M73 67C91 55 124 51 147 63" fill="none" stroke="#f4d4ad" stroke-width="5" stroke-linecap="round" opacity="0.38"/>
+            <path d="M109 48L105 35L116 43L121 34L121 49" fill="#bd8456"/>
+            <ellipse cx="110" cy="156" rx="49" ry="38" fill="url(#muzzle)"/>
+            <ellipse cx="73" cy="143" rx="14" ry="8" fill="#f3a67e" opacity="0.36"/>
+            <ellipse cx="147" cy="143" rx="14" ry="8" fill="#f3a67e" opacity="0.36"/>
+            <g class="eyes eyes-open">
+              <ellipse cx="80" cy="112" rx="8.5" ry="10.5" fill="#34241f"/>
+              <ellipse cx="140" cy="112" rx="8.5" ry="10.5" fill="#34241f"/>
+              <circle cx="83" cy="108" r="2.9" fill="#fff5e7"/>
+              <circle cx="143" cy="108" r="2.9" fill="#fff5e7"/>
+              <circle cx="77" cy="116" r="1.5" fill="#fff5e7" opacity="0.65"/>
+              <circle cx="137" cy="116" r="1.5" fill="#fff5e7" opacity="0.65"/>
+            </g>
+            <g class="eyes eyes-happy" fill="none" stroke="#34241f" stroke-width="5" stroke-linecap="round">
+              <path d="M69 115Q80 102 91 115"/>
+              <path d="M129 115Q140 102 151 115"/>
+            </g>
+            <g class="eyes eyes-sad" fill="none" stroke="#34241f" stroke-width="4.5" stroke-linecap="round">
+              <path d="M69 112L90 119M129 119L150 112"/>
+              <path d="M74 131Q80 127 86 131M134 131Q140 127 146 131" stroke-width="3" opacity="0.55"/>
+            </g>
+            <path d="M94 137Q110 130 126 137Q123 149 110 153Q97 149 94 137Z" fill="#57372c"/>
+            <path d="M110 151L110 162M110 162Q98 173 86 165M110 162Q122 173 134 165" fill="none" stroke="#57372c" stroke-width="4" stroke-linecap="round"/>
+            <path d="M64 187Q110 204 156 187L150 205Q110 219 70 205Z" fill="url(#scarf)"/>
+            <path d="M90 199Q108 208 128 198" fill="none" stroke="#bff8e8" stroke-width="2.4" stroke-linecap="round" opacity="0.75"/>
+            <circle cx="149" cy="194" r="5" fill="#f8d37f"/>
+          </g>
+        </svg>
+      </div>
+      <div class="speech" id="speech" role="status" aria-live="polite">
+        <div class="speech-kicker" id="speech-kicker">На связи</div>
+        <p class="speech-text" id="bubble">Я рядом. Скажу коротко, когда что-то завершится.</p>
+        <div class="speech-typing" aria-hidden="true"><i></i><i></i><i></i></div>
+      </div>
+    </section>
+
+    <main class="stream" id="stream">
+      <div id="offline-note" class="offline-note" role="alert" hidden></div>
+      <section id="plans-section" class="block" hidden aria-labelledby="plans-heading">
+        <div class="section-head">
+          <h2 id="plans-heading">Сейчас в планах</h2>
+          <span class="section-count" id="plans-count"></span>
+        </div>
+        <div id="plans-list" class="plans-list"></div>
+      </section>
+
+      <section class="block" aria-labelledby="feed-heading">
+        <div class="section-head">
+          <h2 id="feed-heading">Что завершилось</h2>
+          <span class="section-count" id="feed-count"></span>
+        </div>
+        <div id="feed" class="feed"></div>
+        <div id="feed-empty" class="empty-state">
+          <div class="empty-icon" aria-hidden="true">☕</div>
+          <div>Пока тихо. Здесь появятся короткие итоги завершённых ходов.</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span class="footer-dot" aria-hidden="true"></span>
+      <span>Слежу за обычными чатами DSH · только этот компьютер</span>
+    </footer>
+  </div>
+
+  <dialog id="result-dialog" class="result-dialog" aria-labelledby="result-title">
+    <form method="dialog" class="result-sheet">
+      <div class="result-top">
+        <span id="result-badge" class="badge">Готово</span>
+        <button class="result-close" value="close" type="submit" aria-label="Закрыть окно результата">×</button>
+      </div>
+      <h2 id="result-title">Результат</h2>
+      <p id="result-meta" class="result-meta"></p>
+      <div id="result-request-wrap" class="result-request-wrap">
+        <div class="result-label">Просили</div>
+        <p id="result-request" class="result-request"></p>
+      </div>
+      <div class="result-label">Коротко</div>
+      <p id="result-summary" class="result-summary"></p>
+      <div id="result-error-wrap" class="result-error-wrap" hidden>
+        <div class="result-label">Подробности</div>
+        <p id="result-error" class="result-error"></p>
+      </div>
+      <details id="result-detail-wrap" class="result-detail-wrap">
+        <summary>Ответ из чата</summary>
+        <pre id="result-detail"></pre>
+      </details>
+      <div id="result-todos-wrap" class="result-todos-wrap" hidden>
+        <div class="result-label">Чек-лист</div>
+        <ul id="result-todos" class="result-todos"></ul>
+      </div>
+      <button class="result-ok" value="close" type="submit">Понятно</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="/companion.js"></script>
+</body>
+</html>
